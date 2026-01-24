@@ -1,15 +1,14 @@
 <?php
 // pages/p_api.php -- HotCRP JSON API access page
-// Copyright (c) 2006-2024 Eddie Kohler; see LICENSE.
+// Copyright (c) 2006-2026 Eddie Kohler; see LICENSE.
 
 class API_Page {
-    /** @return JsonResult */
-    static function go(Contact $user, Qrequest $qreq) {
+    /** @param string $fn
+     * @return JsonResult */
+    static function go(Contact $user, Qrequest $qreq, $fn) {
         // initialize user, paper request
         $conf = $user->conf;
-        if ($qreq->base !== null) {
-            $conf->set_site_path_relative($qreq->navigation(), $qreq->base);
-        }
+        $conf->set_site_path_relative($qreq->navigation(), $qreq->base ?? null);
         if (!$user->has_account_here()
             && ($key = $user->capability("@kiosk"))) {
             $kiosks = $conf->setting_json("__tracker_kiosk") ? : (object) [];
@@ -26,7 +25,6 @@ class API_Page {
         }
 
         // handle requests
-        $fn = $qreq->fn;
         $jr = null;
         if ($fn !== "status") {
             if ($fn !== "track" || $user->is_disabled()) {
@@ -35,26 +33,7 @@ class API_Page {
                 $jr = MeetingTracker::track_api($user, $qreq);
             }
         }
-        $jr = $jr ?? self::status_api($fn, $user, $qreq);
-
-        // maybe save messages in session under a token
-        if ($qreq->smsg
-            && !isset($jr->content["_smsg"])) {
-            $conf->feedback_msg(self::export_messages($jr));
-            $ml = $conf->take_saved_messages();
-            if (empty($ml)) {
-                $jr->content["_smsg"] = false;
-            } else {
-                $jr->content["_smsg"] = $smsg = base48_encode(random_bytes(6));
-                $qreq->open_session();
-                $smsgs = $qreq->gsession("smsg") ?? [];
-                array_unshift($ml, $smsg, Conf::$now);
-                $smsgs[] = $ml;
-                $qreq->set_gsession("smsg", $smsgs);
-            }
-        }
-
-        return $jr;
+        return $jr ?? self::status_api($fn, $user, $qreq);
     }
 
     /** @param string $fn
@@ -68,13 +47,16 @@ class API_Page {
         if (($validate = $uf && $conf->opt("validateApiSpec"))) {
             SpecValidator_API::request($uf, $qreq);
         }
-        $jr = $conf->call_api_on($uf, $fn, $user, $qreq, $conf->paper);
+        $jr = $conf->call_api_on($uf, $fn, $user, $qreq);
         if ($validate) {
             SpecValidator_API::response($uf, $qreq, $jr);
         }
         if ($jr instanceof Downloader) {
             $jr->emit();
-            exit();
+            exit(0);
+        } else if ($jr instanceof PageCompletion) {
+            $jr->emit($qreq);
+            exit(0);
         }
         if ($uf
             && ($uf->redirect ?? false)
@@ -90,7 +72,7 @@ class API_Page {
      * @param Qrequest $qreq
      * @return JsonResult */
     static private function status_api($fn, $user, $qreq) {
-        $prow = $user->conf->paper;
+        $prow = $qreq->paper();
         // default status API to not being pretty printed; it's frequently called
         $jr = (new JsonResult($user->status_json($prow ? [$prow] : [])))
             ->set_pretty_print(false);
@@ -120,10 +102,10 @@ class API_Page {
             }
         }
         if (empty($ml) && isset($jr->content["error"])) { // XXX backward compat
-            $ml[] = new MessageItem(null, "<0>" . $jr->content["error"], 2);
+            $ml[] = MessageItem::error("<0>" . $jr->content["error"]);
         }
         if (empty($ml) && !($jr->content["ok"] ?? ($jr->status <= 299))) {
-            $ml[] = new MessageItem(null, "<0>Internal error", 2);
+            $ml[] = MessageItem::error("<0>Internal error");
         }
         return $ml;
     }
@@ -143,9 +125,9 @@ class API_Page {
                     header("Access-Control-Allow-Headers: {$hdrs}");
                 }
                 header("Access-Control-Allow-Credentials: true");
-                header("Access-Control-Allow-Methods: OPTIONS, GET, HEAD, POST");
+                header("Access-Control-Allow-Methods: OPTIONS, GET, HEAD, POST, DELETE");
                 header("Access-Control-Max-Age: 86400");
-            } else if (in_array($nav->page, ["cacheable", "scorechart", "images", "scripts", "stylesheets"])) {
+            } else if (in_array($nav->page, ["cacheable", "scorechart", "images", "scripts", "stylesheets"], true)) {
                 header("Access-Control-Allow-Origin: *");
                 header("Access-Control-Allow-Methods: OPTIONS, GET, HEAD");
                 header("Access-Control-Max-Age: 86400");
@@ -153,56 +135,50 @@ class API_Page {
                 $ok = false;
             }
         } else {
-            header("Allow: OPTIONS, GET, HEAD, POST"); // XXX other methods?
+            header("Allow: OPTIONS, GET, HEAD, POST, DELETE"); // XXX other methods?
         }
         http_response_code($ok ? 200 : 403);
-        exit();
+        exit(0);
+    }
+
+    static function parameter_error_exit($param, $message) {
+        http_response_code(400);
+        header("Content-Type: application/json; charset=utf-8");
+        echo "{\"ok\": false, \"message_list\": [{\"field\": \"{$param}\", \"message\": \"{$message}\", \"status\": 2}]}\n";
+        exit(0);
     }
 
     /** @param NavigationState $nav
      * @param Conf $conf */
     static function go_nav($nav, $conf) {
-        // argument cleaning
-        if (!isset($_GET["fn"])) {
-            $fn = $nav->path_component(0, true);
-            if ($fn && ctype_digit($fn)) {
-                if (!isset($_GET["p"])) {
-                    $_GET["p"] = $fn;
-                }
-                $fn = $nav->path_component(1, true);
+        // extract function from path
+        $pcindex = 0;
+        $fn = $nav->path_component(0, true);
+        if ($fn && (ctype_digit($fn) || $fn === "new")) {
+            if (isset($_GET["p"]) && $_GET["p"] !== $fn) {
+                self::parameter_error_exit("p", "<0>Parameter conflict");
             }
-            if ($fn) {
-                $_GET["fn"] = $fn;
-            } else if (isset($_GET["track"])) {
-                $_GET["fn"] = "track";
-            } else {
-                http_response_code(400);
-                header("Content-Type: application/json; charset=utf-8");
-                echo '{"ok": false, "message_list": [{"field": "fn", "message": "<0>Parameter missing", "status": 2}]}', "\n";
-                exit();
-            }
+            $_GET["p"] = $fn;
+            ++$pcindex;
+            $fn = $nav->path_component($pcindex, true);
         }
-        if ($_GET["fn"] === "deadlines") {
-            $_GET["fn"] = "status";
-        }
-        if (!isset($_GET["p"])
-            && ($p = $nav->path_component(1, true))
-            && ctype_digit($p)) {
-            $_GET["p"] = $p;
+        if (!$fn) {
+            self::parameter_error_exit("fn", "<0>Parameter missing");
         }
 
-        // trackerstatus is a special case: prevent session creation
-        if ($_GET["fn"] === "trackerstatus") {
-            initialize_request(["no_main_user" => true]);
-            MeetingTracker::trackerstatus_api(Contact::make($conf));
-        } else {
-            list($user, $qreq) = initialize_request(["bearer" => true]);
-            try {
-                $jr = self::go($user, $qreq);
-            } catch (JsonCompletion $jc) {
-                $jr = $jc->result;
+        $qreq = initialize_request($conf, $nav);
+        $qreq->set_path_component_index($pcindex + 1);
+        try {
+            if ($fn === "trackerstatus") {
+                // special case: prevent session creation
+                $jr = MeetingTracker::trackerstatus_api(Contact::make($conf));
+            } else {
+                $user = initialize_user($qreq, ["bearer" => true]);
+                $jr = self::go($user, $qreq, $fn);
             }
-            $jr->emit($qreq);
+        } catch (JsonCompletion $jc) {
+            $jr = $jc->result;
         }
+        $jr->emit($qreq);
     }
 }

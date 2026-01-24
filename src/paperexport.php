@@ -1,15 +1,11 @@
 <?php
 // paperexport.php -- HotCRP helper for reading/storing papers as JSON
-// Copyright (c) 2008-2023 Eddie Kohler; see LICENSE.
+// Copyright (c) 2008-2026 Eddie Kohler; see LICENSE.
 
 class PaperExport {
     /** @var Conf
      * @readonly */
     public $conf;
-    /** @var Contact
-     * @deprecated
-     * @readonly */
-    public $user;
     /** @var Contact
      * @readonly */
     public $viewer;
@@ -42,8 +38,7 @@ class PaperExport {
     function __construct(Contact $viewer) {
         $this->conf = $viewer->conf;
         $this->viewer = $viewer;
-        /** @phan-suppress-next-line PhanDeprecatedProperty */
-        $this->user = $viewer;
+
     }
 
     /** @param bool $x
@@ -181,16 +176,18 @@ class PaperExport {
         }
 
         foreach ($prow->form_fields() as $opt) {
-            if ($this->viewer->can_view_option($prow, $opt)) {
-                $ov = $prow->force_option($opt);
-                $oj = $opt->value_export_json($ov, $this);
-                if ($oj !== null) {
-                    if ($this->use_ids) {
-                        $pj->{$opt->field_key()} = $oj;
-                    } else {
-                        $pj->{$opt->json_key()} = $oj;
-                    }
-                }
+            if (!$this->viewer->can_view_option($prow, $opt)) {
+                continue;
+            }
+            $ov = $prow->force_option($opt);
+            $oj = $opt->value_export_json($ov, $this);
+            if ($oj === null) {
+                continue;
+            }
+            if ($this->use_ids) {
+                $pj->{$opt->field_key()} = $oj;
+            } else {
+                $pj->{$opt->json_key()} = $oj;
             }
         }
 
@@ -198,11 +195,11 @@ class PaperExport {
         $dec = $prow->viewable_decision($this->viewer);
         if ($dec->id !== 0) {
             $pj->decision = $dec->name;
-            if (($dec->catbits & DecisionInfo::CAT_YES) !== 0) {
+            if ($dec->category === DecisionInfo::CAT_YES) {
                 $submitted_status = "accept";
-            } else if ($dec->catbits === DecisionInfo::CB_DESKREJECT) {
+            } else if ($dec->category === DecisionInfo::CAT_DESKREJECT) {
                 $submitted_status = "desk_reject";
-            } else if (($dec->catbits & DecisionInfo::CAT_NO) !== 0) {
+            } else if ($dec->category === DecisionInfo::CAT_STDREJECT) {
                 $submitted_status = "reject";
             }
         }
@@ -230,11 +227,12 @@ class PaperExport {
             $pj->final_submitted_at = $prow->timeFinalSubmitted;
         }
 
+        if ($prow->timeModified > 0) {
+            $pj->modified_at = $prow->timeModified;
+        }
+
         if (($tlist = $prow->sorted_viewable_tags($this->viewer))) {
-            $pj->tags = [];
-            foreach (Tagger::split_unpack($tlist) as $tv) {
-                $pj->tags[] = (object) ["tag" => $tv[0], "value" => $tv[1]];
-            }
+            $pj->tags = Tagger::split($tlist);
         }
 
         return $pj;
@@ -335,7 +333,7 @@ class PaperExport {
                 $rj[$f->uid()] = $f->unparse_json($fval);
             } else if ($fval !== null
                        && $this->include_permissions
-                       && ($my_review || $this->viewer->can_administer($prow))) {
+                       && ($my_review || $this->viewer->is_admin($prow))) {
                 $hidden[] = $f->uid();
             }
         }
