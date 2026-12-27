@@ -10,7 +10,7 @@ class PCConflicts_PaperColumn extends PaperColumn {
         if (!$pl->user->can_view_some_conflicts()) {
             return false;
         }
-        $pl->qopts["allConflictType"] = 1;
+        $pl->sqi->want_allConflictType();
         return true;
     }
     function content_empty(PaperList $pl, PaperInfo $row) {
@@ -18,7 +18,7 @@ class PCConflicts_PaperColumn extends PaperColumn {
     }
     function content(PaperList $pl, PaperInfo $row) {
         $y = [];
-        $pcm = $row->conf->pc_members();
+        $pcm = $row->conf->viewable_pc_members($pl->user);
         foreach ($row->conflict_types() as $uid => $ctype) {
             if (!($pc = $pcm[$uid] ?? null)
                 || !Conflict::is_conflicted($ctype)) {
@@ -31,7 +31,7 @@ class PCConflicts_PaperColumn extends PaperColumn {
     }
     function text(PaperList $pl, PaperInfo $row) {
         $y = [];
-        $pcm = $row->conf->pc_members();
+        $pcm = $row->conf->viewable_pc_members($pl->user);
         foreach ($row->conflict_types() as $uid => $ctype) {
             if (!($pc = $pcm[$uid] ?? null)
                 || !Conflict::is_conflicted($ctype)) {

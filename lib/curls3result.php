@@ -1,24 +1,32 @@
 <?php
 // curls3result.php -- S3 access using curl functions
-// Copyright (c) 2006-2023 Eddie Kohler; see LICENSE.
+// Copyright (c) 2006-2026 Eddie Kohler; see LICENSE.
 
 /** @template T
  * @inherits S3Result<T> */
 class CurlS3Result extends S3Result {
+    /** Minimum acceptable transfer rate in bytes/sec */
+    const LOW_SPEED_LIMIT = 8192;
+    /** Number of contiguous seconds below LOW_SPEED_LIMIT that aborts a
+     * transfer */
+    const LOW_SPEED_TIME = 10;
+
     /** @var ?CurlHandle */
     public $curlh;
     /** @var resource */
     private $_hstream;
     /** @var ?resource */
     private $_dstream;
-    /** @var bool */
-    private $_dstream_local = true;
     /** @var ?resource */
     private $_fstream;
+    /** @var bool */
+    private $_fstream_local = false;
     /** @var int */
     private $_fsize;
     /** @var int */
     private $_xsize = 0;
+    /** @var int */
+    private $_ssize = 0;
     /** @var ?int */
     private $_timeout;
     /** @var int */
@@ -39,8 +47,17 @@ class CurlS3Result extends S3Result {
         parent::__construct($s3, $skey, $method, $args, $finisher);
         if (isset($args["content"])) {
             $this->_fsize = strlen($args["content"]);
-        } else if (isset($args["content_file"])) {
-            $this->_fsize = (int) filesize($args["content_file"]);
+        } else if (($cf = $args["content_file"] ?? null) !== null) {
+            if (is_string($cf)) {
+                if (($sz = @filesize($cf)) !== false) {
+                    $this->_fsize = $sz;
+                }
+            } else if (($stat = fstat($cf))) {
+                $this->_fsize = $stat["size"];
+            }
+            if ($this->_fsize === null) {
+                throw new ErrorException("cannot determine file size");
+            }
             $this->args["Content-Length"] = (string) $this->_fsize;
         } else {
             $this->_fsize = 0;
@@ -53,15 +70,26 @@ class CurlS3Result extends S3Result {
         assert($this->_dstream === null);
         if ($stream) {
             $this->_dstream = $stream;
-            $this->_dstream_local = false;
         }
         return $this;
     }
 
-    /** @param int $xsize
+    /** Set timeout based on expected size. If $xsize < 0, assumes 20MiB.
+     * @param int $xsize
      * @return $this */
     function set_timeout_size($xsize) {
-        $this->_xsize = max($xsize, 0);
+        $this->_xsize = max($xsize < 0 ? 20 << 20 : $xsize, 0);
+        return $this;
+    }
+
+    /** Set the size of an object S3 processes without transferring, as in a
+     * copy. Such a request moves no data while S3 works, so it gets time
+     * based on the size and no low-speed limit. If $ssize < 0, assumes
+     * 20MiB.
+     * @param int $ssize
+     * @return $this */
+    function set_server_size($ssize) {
+        $this->_ssize = max($ssize < 0 ? 20 << 20 : $ssize, 0);
         return $this;
     }
 
@@ -76,50 +104,110 @@ class CurlS3Result extends S3Result {
     function reset() {
         $this->status = null;
         $this->observed_success_timeout = false;
+        $this->runindex = 0;
+        $this->tries = null;
+        $this->first_start = null;
         return $this;
+    }
+
+    /** Return the number of seconds allowed for transferring this request’s
+     * bodies and for S3’s own processing: about 0.5MB/sec for the request
+     * body, 4MB/sec for the response and for server-side processing. Might
+     * return 0; that's ok, it is incremental on top of other timeout values.
+     * @return int */
+    private function size_timeout() {
+        return ($this->_fsize >> 19) + ($this->_xsize >> 22) + ($this->_ssize >> 22);
+    }
+
+    /** Return the timeout scale factor for retry number `$runindex` (≥ 2).
+     * @param int $runindex
+     * @return int */
+    private function retry_factor($runindex) {
+        if (!$this->observed_success_timeout && $runindex > 2) {
+            return 2;
+        }
+        return $runindex;
+    }
+
+    /** Return the timeout in seconds for attempt number `$attempt`, where 1
+     * is the first attempt and 2 the first retry. The default, 0, returns the
+     * default (first-attempt) timeout.
+     * @param int $attempt
+     * @return int */
+    function timeout($attempt = 0) {
+        if ($this->_timeout !== null) {
+            return $this->_timeout;
+        } else if ($attempt <= 1) {
+            return 6 + $this->size_timeout();
+        }
+        return 15 * $this->retry_factor($attempt) + $this->size_timeout();
     }
 
     function prepare() {
         assert($this->runindex > 0 || $this->curlh === null);
         $this->clear_result();
-        if ($this->curlh === null) {
-            $this->curlh = curl_init();
-            curl_setopt($this->curlh, CURLOPT_CONNECTTIMEOUT, 3);
-            curl_setopt($this->curlh, CURLOPT_TIMEOUT,
-                $this->_timeout ?? (6 + ($this->_fsize >> 19) + ($this->_xsize >> 26)));
+        if (!$this->_hstream) {
             $this->_hstream = fopen("php://memory", "w+b");
-            curl_setopt($this->curlh, CURLOPT_WRITEHEADER, $this->_hstream);
-            $this->_dstream = $this->_dstream ?? fopen("php://temp/maxmemory:20971520", "w+b");
-            curl_setopt($this->curlh, CURLOPT_FILE, $this->_dstream);
-        }
-        if (++$this->runindex > 1) {
-            curl_setopt($this->curlh, CURLOPT_FRESH_CONNECT, true);
-            $tf = $this->runindex;
-            if (!$this->observed_success_timeout && $tf > 2) {
-                $tf = 2;
-            }
-            curl_setopt($this->curlh, CURLOPT_CONNECTTIMEOUT, 6 * $tf);
-            curl_setopt($this->curlh, CURLOPT_TIMEOUT,
-                $this->_timeout ?? (15 * $tf + ($this->_xsize >> 26)));
+        } else {
             rewind($this->_hstream);
             ftruncate($this->_hstream, 0);
+        }
+        if (!$this->_dstream) {
+            $this->_dstream = fopen("php://temp/maxmemory:20971520", "w+b");
+        } else {
             rewind($this->_dstream);
             ftruncate($this->_dstream, 0);
         }
+        if (!$this->curlh) {
+            $this->curlh = curl_init();
+            curl_setopt($this->curlh, CURLOPT_WRITEHEADER, $this->_hstream);
+            curl_setopt($this->curlh, CURLOPT_FILE, $this->_dstream);
+            if ($this->_ssize === 0) {
+                curl_setopt($this->curlh, CURLOPT_LOW_SPEED_LIMIT, self::LOW_SPEED_LIMIT);
+                curl_setopt($this->curlh, CURLOPT_LOW_SPEED_TIME, self::LOW_SPEED_TIME);
+            }
+        }
+        ++$this->runindex;
+        if ($this->runindex === 1) {
+            curl_setopt($this->curlh, CURLOPT_CONNECTTIMEOUT, 3);
+        } else {
+            curl_setopt($this->curlh, CURLOPT_FRESH_CONNECT, true);
+            curl_setopt($this->curlh, CURLOPT_CONNECTTIMEOUT, 6 * $this->retry_factor($this->runindex));
+        }
+        curl_setopt($this->curlh, CURLOPT_TIMEOUT, $this->timeout($this->runindex));
         list($this->url, $hdr) = $this->s3->signed_headers($this->skey, $this->method, $this->args);
         curl_setopt($this->curlh, CURLOPT_URL, $this->url);
-        curl_setopt($this->curlh, CURLOPT_CUSTOMREQUEST, $this->method);
+        // Set curl behavior (e.g. whether to wait for a response body), then
+        // set the method
         if (isset($this->args["content"])) {
+            // www-form-encoded request body
             curl_setopt($this->curlh, CURLOPT_POSTFIELDS, $this->args["content"]);
-        } else if (isset($this->args["content_file"])) {
+        } else if (($cf = $this->args["content_file"] ?? null) !== null) {
+            // file request body
             if ($this->_fstream) {
                 rewind($this->_fstream);
-            } else {
+            } else if (is_string($cf)) {
                 $this->_fstream = fopen($this->args["content_file"], "rb");
+                $this->_fstream_local = true;
+            } else {
+                rewind($cf);
+                $this->_fstream = $cf;
             }
-            curl_setopt($this->curlh, CURLOPT_PUT, true);
+            curl_setopt($this->curlh, CURLOPT_UPLOAD, true);
             curl_setopt($this->curlh, CURLOPT_INFILE, $this->_fstream);
+            if (defined("CURLOPT_INFILESIZE_LARGE") && $this->_fsize > 2147483647) {
+                curl_setopt($this->curlh, CURLOPT_INFILESIZE_LARGE, $this->_fsize);
+            } else {
+                curl_setopt($this->curlh, CURLOPT_INFILESIZE, $this->_fsize);
+            }
+        } else if ($this->method === "HEAD") {
+            // no request body, no response body
+            curl_setopt($this->curlh, CURLOPT_NOBODY, true);
+        } else {
+            // no request body, yes response body
+            curl_setopt($this->curlh, CURLOPT_HTTPGET, true);
         }
+        curl_setopt($this->curlh, CURLOPT_CUSTOMREQUEST, $this->method);
         $hdr[] = "Expect:";
         $hdr[] = "Transfer-Encoding:";
         curl_setopt($this->curlh, CURLOPT_HTTPHEADER, $hdr);
@@ -128,7 +216,7 @@ class CurlS3Result extends S3Result {
     }
 
     function exec() {
-        curl_exec($this->curlh);
+        return curl_exec($this->curlh);
     }
 
     function parse_result() {
@@ -139,8 +227,6 @@ class CurlS3Result extends S3Result {
         $this->status = curl_getinfo($this->curlh, CURLINFO_RESPONSE_CODE);
         if ($this->status === 0) {
             $this->status = null;
-        } else if ($this->status === 403) {
-            $this->status = $this->s3->check_403();
         }
         if (curl_errno($this->curlh) !== 0) {
             error_log("{$this->method} {$this->url} -> {$this->status} {$this->status_text}: CURL error " . curl_errno($this->curlh) . "/" . curl_error($this->curlh));
@@ -159,20 +245,25 @@ class CurlS3Result extends S3Result {
                 $this->status = 598;
             }
         }
-        if ($this->status !== null && S3Client::$verbose) {
-            error_log("{$this->method} {$this->url} -> {$this->status} {$this->status_text}");
+        $this->s3->account($this->status);
+        if ($this->status !== null && $this->s3->verbose) {
+            $time = sprintf("%.0fms", (microtime(true) - $this->first_start) * 1000);
+            error_log("{$this->method} {$this->url} -> {$this->status} {$this->status_text} in {$time}");
         }
         if ($this->status !== null && $this->status !== 500) {
             $this->close();
             return true;
-        } else {
-            return false;
         }
+        return false;
     }
 
     /** @return $this */
     function run() {
-        while ($this->status === null || $this->status === 500) {
+        if ($this->status !== null && $this->status !== 500) {
+            return $this;
+        }
+        $t0 = microtime(true);
+        while (true) {
             $this->prepare();
             $this->exec();
             if ($this->parse_result()) {
@@ -182,13 +273,17 @@ class CurlS3Result extends S3Result {
             S3Client::$retry_timeout_allowance -= $timeout;
             usleep((int) (1000000 * $timeout));
         }
-        Conf::$blocked_time += microtime(true) - $this->first_start;
+        // NB only count time actually spent blocking in this call
+        Conf::$blocked_time += microtime(true) - $t0;
         return $this;
     }
 
     /** @return string */
     function response_body() {
         $this->run();
+        if ($this->_dstream === null) {
+            return "";
+        }
         rewind($this->_dstream);
         return stream_get_contents($this->_dstream);
     }
@@ -196,10 +291,11 @@ class CurlS3Result extends S3Result {
     function close() {
         if ($this->curlh !== null) {
             fclose($this->_hstream);
-            if ($this->_fstream) {
+            if ($this->_fstream !== null && $this->_fstream_local) {
                 fclose($this->_fstream);
             }
             $this->curlh = $this->_hstream = $this->_fstream = null;
+            $this->_fstream_local = false;
             if ($this->_dstream) {
                 fflush($this->_dstream);
             }
@@ -210,7 +306,6 @@ class CurlS3Result extends S3Result {
         if ($this->_dstream) {
             fclose($this->_dstream);
             $this->_dstream = null;
-            $this->_dstream_local = true;
         }
     }
 }

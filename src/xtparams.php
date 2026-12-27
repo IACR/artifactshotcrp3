@@ -1,6 +1,6 @@
 <?php
 // xtparams.php -- HotCRP class for expanding extensions
-// Copyright (c) 2006-2025 Eddie Kohler; see LICENSE.
+// Copyright (c) 2006-2026 Eddie Kohler; see LICENSE.
 
 class XtParams {
     /** @var Conf
@@ -12,7 +12,7 @@ class XtParams {
     /** @var bool */
     private $follow_alias = true;
     /** @var bool */
-    private $warn_deprecated = true;
+    private $warn_deprecated = false;
     /** @var string */
     private $reflags = "";
     /** @var ?string */
@@ -20,13 +20,19 @@ class XtParams {
     /** @var ?list<callable(string,object,XtParams):(?bool)> */
     public $primitive_checkers;
     /** @var ?object */
-    public $last_match;
+    private $priority_barrier;
     /** @var ?Qrequest */
     public $qreq;
     /** @var ?ComponentSet */
     public $component_set;
     /** @var ?PaperList */
     public $paper_list;
+    /** @var ?TokenInfo */
+    public $token;
+    /** @var string */
+    private $_str;
+    /** @var int */
+    private $_pos;
 
     /** @param Conf $conf
      * @param ?Contact $user */
@@ -82,53 +88,61 @@ class XtParams {
 
     /** @param string $s
      * @param ?object $xt
-     * @param bool $simple
+     * @param bool $complex
      * @return bool */
-    function check_string($s, $xt, $simple = false) {
+    function check_string($s, $xt, $complex = false) {
         $user = $this->user;
-        if ($s === "chair" || $s === "admin") {
-            return !$user || $user->privChair;
-        } else if ($s === "manager") {
-            return !$user || $user->is_manager();
-        } else if ($s === "pc") {
-            return !$user || $user->isPC;
-        } else if ($s === "pc_member") {
-            return !$user || $user->is_pc_member();
-        } else if ($s === "author") {
-            return !$user || $user->is_author();
-        } else if ($s === "reviewer") {
-            return !$user || $user->is_reviewer();
-        } else if ($s === "view_review") {
-            return !$user || $user->can_view_some_review();
-        } else if ($s === "!empty") {
-            return !$user || !$user->is_empty();
-        } else if ($s === "empty") {
-            return $user && $user->is_empty();
-        } else if ($s === "email") {
-            return !$user || $user->has_email();
-        } else if ($s === "disabled") {
-            return $user && $user->is_disabled();
-        } else if ($s === "!disabled") {
-            return !$user || !$user->is_disabled();
-        } else if ($s === "allow" || $s === "true") {
-            return true;
-        } else if ($s === "deny" || $s === "false") {
-            return false;
-        } else if (!$simple && strcspn($s, " !&|()") !== strlen($s)) {
+        if (strlen($s) <= 11 // length of longest basic term (view_review)
+            && strpos($s, ".") === false) {
+            if ($s === "chair") { // fast path
+                return !$user || $user->privChair;
+            } else if ($s === "manager") {
+                return !$user || $user->is_manager();
+            } else if ($s === "pc") {
+                return !$user || $user->isPC;
+            } else if ($s === "admin") {
+                return !$user || $user->privChair;
+            } else if ($s === "pc_member") {
+                return !$user || $user->is_pc_member();
+            } else if ($s === "author") {
+                return !$user || $user->is_author();
+            } else if ($s === "reviewer") {
+                return !$user || $user->is_reviewer();
+            } else if ($s === "view_review") {
+                return !$user || $user->can_view_some_review();
+            } else if ($s === "!empty") {
+                return !$user || !$user->is_empty();
+            } else if ($s === "empty") {
+                return $user && $user->is_empty();
+            } else if ($s === "email") {
+                return !$user || $user->has_email();
+            } else if ($s === "disabled") {
+                return $user && $user->is_disabled();
+            } else if ($s === "!disabled") {
+                return !$user || !$user->is_disabled();
+            } else if ($s === "allow" || $s === "true") {
+                return true;
+            } else if ($s === "deny" || $s === "false") {
+                return false;
+            }
+        }
+        if (!$complex && strcspn($s, " !&|()") !== strlen($s)) {
+            $save_str = $this->_str;
+            $save_pos = $this->_pos;
+            $this->_str = $s;
             $e = $this->check_complex_string($s, $xt);
+            $this->_str = $save_str;
+            $this->_pos = $save_pos;
             if ($e === null) {
                 throw new UnexpectedValueException("xt_check syntax error in `{$s}`");
             }
             return $e;
-        } else if (strpos($s, "::") !== false) {
-            Conf::xt_resolve_require($xt);
-            return call_user_func($s, $xt, $this);
         } else if (str_starts_with($s, "opt.")) {
-            list($x, $compar, $compval) = self::split_comparison($s);
+            list($x, $compar, $compval) = $this->split_comparison($s, $complex);
             $v = $this->conf->opt(substr($x, 4));
             return self::resolve_comparison($v, $compar, $compval);
         } else if (str_starts_with($s, "setting.")) {
-            list($x, $compar, $compval) = self::split_comparison($s);
+            list($x, $compar, $compval) = $this->split_comparison($s, $complex);
             $v = $this->conf->setting(substr($x, 8));
             return self::resolve_comparison($v, $compar, $compval);
         } else if (str_starts_with($s, "conf.")) {
@@ -137,6 +151,11 @@ class XtParams {
         } else if (str_starts_with($s, "user.")) {
             $f = substr($s, 5);
             return !$user || $user->$f();
+        } else if (str_starts_with($s, "tag:")) {
+            return !$user || $user->has_tag(substr($s, 4));
+        } else if (strpos($s, "::") !== false) {
+            Conf::xt_resolve_require($xt);
+            return call_user_func($s, $xt, $this);
         }
         if (isset($this->primitive_checkers)) {
             foreach ($this->primitive_checkers as $checker) {
@@ -149,18 +168,48 @@ class XtParams {
     }
 
     /** @param string $s
+     * @param int $p
+     * @return 0|1|2 */
+    static private function oplen_at($s, $p) {
+        $oplen = strspn($s, "!=<>", $p);
+        if ($oplen === 1
+            ? $s[$p] !== "!"
+            : $oplen === 2 && $s[$p + 1] === "=") {
+            return $oplen;
+        }
+        return 0;
+    }
+
+    /** @param string $word
+     * @param bool $complex
      * @return array{string,string,string} */
-    static private function split_comparison($s) {
-        $len = strlen($s);
-        $p = strcspn($s, "!=<>");
-        if ($p === $len) {
-            return [$s, "", ""];
+    private function split_comparison($word, $complex) {
+        if (!$complex) {
+            $rest = $word;
+            $p = strcspn($rest, "!=<>");
+        } else {
+            $rest = $this->_str;
+            $p = $this->_pos + strspn($rest, " ", $this->_pos);
         }
-        $op = $s[$p];
-        if ($p + 1 !== $len && $s[$p+1] === "=") {
-            $op .= "=";
+        if (($oplen = self::oplen_at($rest, $p)) === 0) {
+            return [$word, "", ""];
         }
-        return [substr($s, 0, $p), $op, substr($s, $p + strlen($op))];
+        if (!$complex) {
+            return [substr($word, 0, $p), substr($rest, $p, $oplen), substr($rest, $p + $oplen)];
+        }
+        $vp = $p + $oplen + strspn($rest, " ", $p + $oplen);
+        $vep = $vp + strcspn($rest, " ()&|", $vp);
+        $this->_pos = $vep;
+        return [$word, substr($rest, $p, $oplen), substr($rest, $vp, $vep - $vp)];
+    }
+
+    /** @param string $word */
+    private function maybe_skip_comparison($word) {
+        if (str_starts_with($word, "opt.")
+            || str_starts_with($word, "setting.")) {
+            // called for its side effect
+            $this->split_comparison("", true);
+        }
     }
 
     /** @param mixed $v
@@ -206,7 +255,7 @@ class XtParams {
                     return null;
                 }
                 $prec = $ch === "&" ? 2 : 1;
-                $e = self::check_complex_resolve_stack($stk, $e, $prec);
+                self::check_complex_resolve_stack($stk, $e, $eval, $prec);
                 $stk[] = [$prec, $e, $eval];
                 $eval = self::check_complex_want_eval($stk);
                 $e = null;
@@ -215,38 +264,44 @@ class XtParams {
                 if ($e === null) {
                     return null;
                 }
-                $e = self::check_complex_resolve_stack($stk, $e, 1);
+                self::check_complex_resolve_stack($stk, $e, $eval, 1);
                 if (empty($stk)) {
                     return null;
                 }
+                $eval = $stk[count($stk) - 1][2];
                 array_pop($stk);
-                $eval = self::check_complex_want_eval($stk);
                 ++$p;
             } else {
                 if ($e !== null) {
                     return null;
                 }
-                $wl = strcspn($s, " &|()", $p);
-                $e = $eval && $this->check_string(substr($s, $p, $wl), $xt, true);
-                $p += $wl;
+                $wl = strcspn($s, " &|()=!<>", $p);
+                $word = substr($s, $p, $wl);
+                $this->_pos = $p + $wl;
+                $e = $eval && $this->check_string($word, $xt, true);
+                if (!$eval) {
+                    $this->maybe_skip_comparison($word);
+                }
+                $p = $this->_pos;
             }
         }
         if (!empty($stk) && $e !== null) {
-            $e = self::check_complex_resolve_stack($stk, $e, 1);
+            self::check_complex_resolve_stack($stk, $e, $eval, 1);
         }
         return empty($stk) ? $e : null;
     }
 
     /** @param list<array{int,?bool,bool}> &$stk
-     * @param bool $e
-     * @param int $prec
-     * @return bool */
-    static private function check_complex_resolve_stack(&$stk, $e, $prec) {
+     * @param bool &$e
+     * @param bool &$eval
+     * @param int $prec */
+    static private function check_complex_resolve_stack(&$stk, &$e, &$eval, $prec) {
         $n = count($stk) - 1;
         while ($n >= 0 && $stk[$n][0] >= $prec) {
             $se = array_pop($stk);
             '@phan-var array{int,?bool,bool} $se';
             --$n;
+            $eval = $se[2];
             if ($se[0] === 9) {
                 $e = !$e;
             } else if ($se[0] === 2) {
@@ -255,7 +310,6 @@ class XtParams {
                 $e = $se[1] || $e;
             }
         }
-        return $e;
     }
 
     /** @param list<array{int,?bool,bool}> $stk
@@ -314,6 +368,14 @@ class XtParams {
         return [];
     }
 
+    /** @param ?object $context
+     * @return ?object */
+    function swap_search_context($context = null) {
+        $old_context = $this->priority_barrier;
+        $this->priority_barrier = $context;
+        return $old_context;
+    }
+
     /** @param array<string,list<object>> $map
      * @param string $name
      * @return ?object */
@@ -344,15 +406,18 @@ class XtParams {
                 continue;
             }
             while ($first < $last && ($xt->merge ?? false)) {
-                $nxt = $list[$first];
+                $xxt = $list[$first];
                 ++$first;
-                if ($reqkey !== null && !($nxt->{$reqkey} ?? null)) {
+                if ($reqkey !== null && !($xxt->{$reqkey} ?? null)) {
                     continue;
                 }
                 // apply overlay ($xt) to new base ($nxt)
-                $nxt = clone $nxt;
+                $nxt = clone $xxt;
+                $nxt->__next = $xxt;
                 foreach (get_object_vars($xt) as $k => $v) {
-                    if ($k === "merge" || $k === "__source_order") {
+                    if ($k === "merge"
+                        || $k === "__source_order"
+                        || $k === "__next") {
                         // skip
                     } else if (!property_exists($nxt, $k)
                                || !is_object($v)
@@ -367,9 +432,11 @@ class XtParams {
             }
             if (isset($xt->deprecated) && $xt->deprecated && $this->warn_deprecated) {
                 $name = $xt->name ?? "<unknown>";
-                error_log("{$this->conf->dbname}: deprecated use of `{$name}`\n" . debug_string_backtrace());
+                error_log("{$this->conf->dbname}: deprecated use of `{$name}` in " . caller_landmark(1, '/\AXt/'));
             }
-            $this->last_match = $xt;
+            if ($this->priority_barrier === null) {
+                $this->priority_barrier = $xt;
+            }
             if ($this->checkf($xt)) {
                 return $xt;
             }
@@ -394,7 +461,7 @@ class XtParams {
     function search_factories($factories, $name, $found) {
         $xts = [$found];
         foreach ($factories as $fxt) {
-            if (Conf::xt_priority_compare($fxt, $found ?? $this->last_match) > 0) {
+            if (Conf::xt_priority_compare($fxt, $found ?? $this->priority_barrier) > 0) {
                 break;
             }
             if (!isset($fxt->match)) {
@@ -412,11 +479,9 @@ class XtParams {
             $this->user = $this->user ?? $this->conf->root_user();
             if (isset($fxt->expand_function)) {
                 $r = call_user_func($fxt->expand_function, $name, $this, $fxt, $m);
+                $r = is_object($r) ? [$r] : $r;
             } else {
-                $r = (object) ["name" => $name, "match_data" => $m];
-            }
-            if (is_object($r)) {
-                $r = [$r];
+                $r = [(object) ["name" => $name, "match_data" => $m]];
             }
             foreach ($r ? : [] as $xt) {
                 self::xt_combine($xt, $fxt);
@@ -432,6 +497,14 @@ class XtParams {
             }
         }
         return $xts;
+    }
+
+    /** @param object $xt */
+    function mark_priority_barrier($xt) {
+        if (!$this->priority_barrier
+            || Conf::xt_priority_compare($this->priority_barrier, $xt) > 0) {
+            $this->priority_barrier = $xt;
+        }
     }
 
     /** @param object $xt1

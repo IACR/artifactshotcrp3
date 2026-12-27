@@ -24,7 +24,7 @@ class AuthorMatch_SearchTerm extends SearchTerm {
         $type = $sword->kwdef->name;
         if ($word === "any" && $sword->kwexplicit && !$sword->quoted) {
             $type = substr($type, 0, 2);
-            return new TextMatch_SearchTerm($srch->user, $type === "co" ? "co" : "au", true, false);
+            return new TextMatch_SearchTerm($srch->user, $type === "co" ? "co" : "au", true);
         } else if (($matcher = AuthorMatcher::make_string_guess($word))) {
             return new AuthorMatch_SearchTerm($srch->user, $type, $matcher);
         } else {
@@ -34,10 +34,10 @@ class AuthorMatch_SearchTerm extends SearchTerm {
 
     function sqlexpr(SearchQueryInfo $sqi) {
         if ($this->type !== "comatch") {
-            $sqi->add_column("authorInformation", "Paper.authorInformation");
+            $sqi->add_column("authorInformation");
         }
         if ($this->type !== "aumatch") {
-            $sqi->add_column("collaborators", "Paper.collaborators");
+            $sqi->add_column("collaborators");
         }
         if ($this->type === "aumatch") {
             return "Paper.authorInformation!=''";
@@ -67,8 +67,5 @@ class AuthorMatch_SearchTerm extends SearchTerm {
             }
         }
         return false;
-    }
-    function about() {
-        return self::ABOUT_PAPER;
     }
 }

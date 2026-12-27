@@ -13,13 +13,13 @@ class LoginHelper {
         // if user signed out of HTTP authentication, send a reauth request
         if ($qreq->has_gsession("reauth")) {
             $qreq->unset_gsession("reauth");
-            header("HTTP/1.0 401 Unauthorized");
+            Navigation::http_response_code(401 /* Unauthorized */);
             if (is_string($conf->opt("httpAuthLogin"))) {
-                header("WWW-Authenticate: " . $conf->opt("httpAuthLogin"));
+                Navigation::header("WWW-Authenticate: " . $conf->opt("httpAuthLogin"));
             } else {
-                header("WWW-Authenticate: Basic realm=\"HotCRP\"");
+                Navigation::header("WWW-Authenticate: Basic realm=\"HotCRP\"");
             }
-            exit(0);
+            Navigation::complete();
         }
 
         // if user is still valid, OK
@@ -29,51 +29,50 @@ class LoginHelper {
 
         // check HTTP auth
         if (!isset($_SERVER["REMOTE_USER"]) || !$_SERVER["REMOTE_USER"]) {
-            header("HTTP/1.0 401 Unauthorized");
+            Navigation::http_response_code(401 /* Unauthorized */);
             $qreq->print_header("Error", "home", ["body_class" => "body-error"]);
             $conf->feedback_msg([
                 MessageItem::error("<0>Authentication required"),
                 MessageItem::inform("<0>This site is using HTTP authentication to manage its users, but you have not provided authentication data. This usually indicates a server configuration error.")
             ]);
             $qreq->print_footer();
-            exit(0);
+            Navigation::complete();
         }
         $qreq->email = $_SERVER["REMOTE_USER"];
 
         $info = self::login_info($conf, $qreq); // XXX
         if ($info["ok"]) {
-            $conf->redirect($info["redirect"] ?? "");
+            $qreq->redirect($info["redirect"] ?? "");
         } else {
-            header("HTTP/1.0 401 Unauthorized");
+            Navigation::http_response_code(401 /* Unauthorized */);
             $qreq->print_header("Error", "home", ["body_class" => "body-error"]);
             $conf->feedback_msg([
                 MessageItem::error("<0>Authentication error"),
                 MessageItem::inform("<0>This site is using HTTP authentication to manage its users. You have provided incorrect authentication data.")
             ]);
             $qreq->print_footer();
-            exit(0);
+            Navigation::complete();
         }
     }
 
-    /** @return array{ok:true,user:Contact}|array{ok:false} */
-    static private function user_lookup(Conf $conf, Qrequest $qreq) {
-        // Look up the account information
-        // to determine if the user is registered
+    /** Trim the requested email. */
+    static private function clean_email(Qrequest $qreq) {
         if (isset($qreq->email)) {
             $qreq->email = simplify_whitespace($qreq->email);
         }
+    }
+
+    /** Look up the account for `$qreq->email`. Under external login, the
+     * account must be the one named by the authenticated username.
+     * @param ?list<string> $keys
+     * @return array{ok:true,user:Contact}|array{ok:false} */
+    static private function user_lookup(Conf $conf, Qrequest $qreq, $keys = null) {
         if (!isset($qreq->email) || $qreq->email === "") {
             return ["ok" => false, "email" => true, "noemail" => true];
         }
-        if (strpos($qreq->email, "@") === false
-            && strpos($qreq->email, "%40") !== false) {
-            foreach ($qreq->keys() as $k) {
-                $qreq[$k] = rawurldecode($qreq[$k]);
-            }
-        }
         $u = $conf->user_by_email($qreq->email);
         if (!$u) {
-            $keys = ["firstName", "first", "lastName", "last", "name", "email", "affiliation", "country"];
+            $keys = $keys ?? ["email", "firstName", "first", "lastName", "last", "name", "affiliation", "country"];
             // maybe include preferredEmail
             $lt = $conf->login_type();
             if ($lt === "htauth") {
@@ -87,6 +86,14 @@ class LoginHelper {
                 $keys[] = "preferredEmail";
             }
             $u = Contact::make_keyed($conf, $qreq->subset_as_array(...$keys));
+            // A contactdb identity outranks request-supplied props
+            if (($cdbu = $u->cdb_user())) {
+                $u->import_prop($cdbu, $cdbu->is_placeholder() ? 2 : 0);
+            }
+        }
+        if ($conf->external_login()
+            && strcasecmp($u->email, $qreq->email) !== 0) {
+            return ["ok" => false, "email" => true, "invalidemail" => true];
         }
         return ["ok" => true, "user" => $u];
     }
@@ -95,11 +102,20 @@ class LoginHelper {
     static function login_info(Conf $conf, Qrequest $qreq) {
         assert($qreq->valid_post());
 
+        $lt = $conf->login_type();
+        if ($lt === "none" || $lt === "oauth") {
+            return ["ok" => false, "nologin" => true];
+        }
+
+        // The web server has already authenticated an htauth username, so
+        // it is used as is
+        if ($lt !== "htauth") {
+            self::clean_email($qreq);
+        }
+
         // LDAP login precedes validation (to set $qreq components)
-        if (($lt = $conf->login_type()) === "ldap") {
+        if ($lt === "ldap") {
             $info = LdapLogin::ldap_login_info($conf, $qreq);
-        } else if ($lt === "none" || $lt === "oauth") {
-            $info = ["ok" => false, "nologin" => true];
         } else {
             $info = ["ok" => true];
         }
@@ -113,10 +129,10 @@ class LoginHelper {
         if ($info["ok"]) {
             /** @phan-suppress-next-line PhanTypePossiblyInvalidDimOffset */
             $user = $info["user"];
-            if ($lt) {
+            if ($conf->external_login()) {
                 $info = self::check_external_login($user);
             } else {
-                $info = $user->check_password_info(trim((string) $qreq->password));
+                $info = $user->check_password_info(trim((string) $qreq->get_b("password")));
             }
         }
 
@@ -126,6 +142,11 @@ class LoginHelper {
     /** @param Contact $user
      * @return array{ok:true,user:Contact}|array{ok:false,disabled?:true,email?:true} */
     static function check_external_login($user) {
+        // External identities must be printable ASCII without quotes or
+        // angle brackets
+        if (!preg_match('/\A[\x21\x23-\x3B\x3D\x3F-\x7E]+\z/', $user->email)) {
+            return ["ok" => false, "email" => true, "invalidemail" => true];
+        }
         if ($user->contactdb_disabled()) {
             return ["ok" => false, "disabled" => true, "email" => true];
         }
@@ -148,7 +169,7 @@ class LoginHelper {
     static function login_complete($info, Qrequest $qreq) {
         if (!$info["ok"]) {
             foreach ($info["usec"] ?? [] as $use) {
-                $use->store($qreq->qsession());
+                $use->store($qreq);
             }
             return $info;
         }
@@ -160,13 +181,14 @@ class LoginHelper {
         $xuser = $luser->contactId ? $luser : $luser->cdb_user();
         $xuser->mark_login();
 
-        // store authentication
+        // store authentication and theme
         $qs = $qreq->qsession();
         $qs->open_new_sid();
-        UserSecurityEvent::session_user_add($qs, $xuser->email);
+        $ui = UserSecurityEvent::session_user_add($qs, $xuser->email);
         foreach ($info["usec"] ?? [] as $use) {
-            $use->set_email($xuser->email)->store($qs);
+            $use->set_email($xuser->email)->store($qreq);
         }
+        UpdateSession::apply_theme($qs, $ui, $xuser->theme());
 
         // activate
         $user = $xuser->activate($qreq, false);
@@ -175,7 +197,7 @@ class LoginHelper {
         $nav = $qreq->navigation();
         $url = $nav->server . $nav->base_path;
         if ($qreq->has_gsession("us")) {
-            $url .= "u/" . Contact::session_index_by_email($qs, $user->email) . "/";
+            $url .= "u/{$ui}/";
         }
         $url .= "?postlogin=1";
         if ($qreq->redirect !== null && $qreq->redirect !== "1") {
@@ -190,14 +212,23 @@ class LoginHelper {
         return $info;
     }
 
-    /** @return bool */
-    static private function check_setup_phase(Contact $user) {
-        if ($user->conf->setting("setupPhase")) {
-            $user->ensure_account_here()->save_roles(Contact::ROLE_ADMIN, null);
-            $user->conf->save_setting("setupPhase", null);
-            return true;
+    /** Potentially make the conference’s first user its administrator
+     * (only if no contactdb and no existing admin). Ends setup phase.
+     * @return bool */
+    static function check_setup_phase(Contact $user) {
+        $conf = $user->conf;
+        if (!$conf->setting("setupPhase")) {
+            return false;
         }
-        return false;
+        $created = !$conf->contactdb()
+            && $conf->fetch_ivalue("select exists (select * from ContactInfo where roles!=0 and (roles&?)!=0) from dual", Contact::ROLE_ADMIN | Contact::ROLE_CHAIR) === 0;
+        if ($created) {
+            $u = $user->ensure_account_here();
+            $u->save_roles(($u->roles & Contact::ROLE_DBMASK) | Contact::ROLE_ADMIN, null);
+            SiteURL_SettingParser::record_site_url($user);
+        }
+        $conf->save_setting("setupPhase", null);
+        return $created;
     }
 
     static function check_postlogin(Contact $user, Qrequest $qreq) {
@@ -218,18 +249,18 @@ class LoginHelper {
             $where = $login_bounce[1];
         } else {
             $qreq->set_csession("freshlogin", true);
-            $where = $user->conf->hoturl_raw("index");
+            $where = $user->conf->hoturl("index");
         }
-        $user->conf->redirect($where);
-        exit(0);
+        $qreq->redirect($where);
     }
 
 
-    /** @return array{ok:true,user:Contact}|array{ok:false,email?:true} */
+    /** @return array{ok:true,user:Contact,mailtemplate:string}|array{ok:false,email?:true} */
     static function new_account_info(Conf $conf, Qrequest $qreq) {
         assert(!$conf->external_login() && $conf->allow_user_self_register());
         assert($qreq->valid_post());
 
+        self::clean_email($qreq);
         $info = self::user_lookup($conf, $qreq);
         if (!$info["ok"]) {
             return $info;
@@ -277,7 +308,9 @@ class LoginHelper {
             return ["ok" => false, "noreset" => true];
         }
 
-        $info = self::user_lookup($conf, $qreq);
+        // take nothing but the email from the request
+        self::clean_email($qreq);
+        $info = self::user_lookup($conf, $qreq, ["email"]);
         if (!$info["ok"]) {
             return $info;
         }
@@ -316,11 +349,29 @@ class LoginHelper {
     }
 
 
+    /** Return an error message if `$input` can't be a new password.
+     * @param string $input
+     * @return ?string */
+    static function new_password_problem($input) {
+        if (trim($input) !== $input) {
+            return "<0>Passwords cannot begin or end with spaces";
+        } else if (!is_valid_utf8($input)) {
+            return "<0>Invalid UTF-8 in password";
+        } else if (UnicodeHelper::utf8_glyphlen($input) <= 5) {
+            return "<0>Password too short";
+        } else if (strlen($input) > 72) {
+            return "<0>Password too long";
+        } else if (!Contact::valid_password($input)) {
+            return "<0>Invalid password";
+        }
+        return null;
+    }
+
     /** @param bool $explicit
      * @return Contact */
     static function logout(Contact $user, Qrequest $qreq, $explicit) {
         $qsess = $qreq->qsession();
-        if ($qsess->maybe_open()) {
+        if ($qsess->maybe_open($user->conf)) {
             $qsess->clear();
             $qsess->commit();
         }
@@ -374,7 +425,7 @@ class LoginHelper {
                 && $conf->allow_user_self_register()
                 && $email !== ""
                 && !($info["deleted"] ?? false)) {
-                $args[] = new FmtArg("newaccount", $conf->hoturl_raw("newaccount", ["email" => $email]));
+                $args[] = new FmtArg("newaccount", $conf->hoturl("newaccount", ["email" => $email]));
             }
         } else if ($info["unset"] ?? false) {
             $e = "<0>User {email} has not set a password";
@@ -401,9 +452,11 @@ class LoginHelper {
 
         if ($email !== "") {
             $args[] = new FmtArg("email", $email, 0);
-            $args[] = new FmtArg("signin", $conf->hoturl_raw("signin", ["email" => $email]), 0);
-            if ($info["can_reset"] ?? false) {
-                $args[] = new FmtArg("forgotpassword", $conf->hoturl_raw("forgotpassword", ["email" => $email]), 0);
+            $args[] = new FmtArg("signin", $conf->hoturl("signin", ["email" => $email]), 0);
+            // offer password reset only if the site can send reset links
+            if (($info["can_reset"] ?? false)
+                && $conf->safe_baseurl() !== null) {
+                $args[] = new FmtArg("forgotpassword", $conf->hoturl("forgotpassword", ["email" => $email]), 0);
             }
         }
         if ($problem) {
@@ -421,9 +474,10 @@ class LoginHelper {
 
         if (($info["allow_redirect"] ?? false)
             && $problem !== "bad_password"
-            && ($urlarg = Fmt::find_arg($args, "forgotpassword"))) {
+            && ($urlarg = Fmt::find_arg($args, "forgotpassword"))
+            && Qrequest::$main_request) {
             $conf->error_msg($msg);
-            $conf->redirect($urlarg->value);
+            Qrequest::$main_request->redirect($urlarg->value);
         }
 
         if (!$ms) {

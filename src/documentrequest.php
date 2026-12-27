@@ -36,7 +36,7 @@ class DocumentRequest extends MessageSet implements JsonSerializable {
     /** @var ?DocumentInfo */
     private $doc;
     /** @var ?int */
-    private $history_nactive;
+    private $active_count;
     /** @var list<FileFilter>
      * @readonly */
     public $filters = [];
@@ -47,6 +47,8 @@ class DocumentRequest extends MessageSet implements JsonSerializable {
     public $cacheable = false;
     /** @var int */
     private $_error_status = 404;
+    /** @var null|int|string */
+    private $_error_scope;
 
     /** @param string $s
      * @param string $field
@@ -70,6 +72,7 @@ class DocumentRequest extends MessageSet implements JsonSerializable {
     function __construct($req, Contact $viewer, $path = null) {
         $this->conf = $viewer->conf;
         $this->viewer = $viewer;
+        $this->set_message_formatter($this->conf);
 
         $want_path = !isset($req["p"]) && !isset($req["paperId"]);
         if (!$want_path) {
@@ -89,6 +92,8 @@ class DocumentRequest extends MessageSet implements JsonSerializable {
 
         if (isset($req["attachment"])) {
             $this->attachment = $req["attachment"];
+        } else if (!$want_path && $dtname && isset($req["file"])) {
+            $this->attachment = $req["file"];
         }
 
         if ($want_path) {
@@ -99,17 +104,20 @@ class DocumentRequest extends MessageSet implements JsonSerializable {
             }
             $pidstr = $dtname = "";
             $encattachment = null;
-            if (preg_match('/\A(?:p|paper|sub|submission)(\d+)\/+(.*)\z/', $path, $m)) {
+            if (preg_match('/\A(?:p|paper|sub|submission)(\d+)\/++(.*)\z/', $path, $m)) {
                 $pidstr = $m[1];
-                if (preg_match('/\A([^\/]+)\.[^\/]+\z/', $m[2], $mm)) {
+                if (preg_match('/\A(?=[^\/]*+\z)([^\/]+)\.[^\/]+\z/', $m[2], $mm)) {
                     $dtname = urldecode($mm[1]);
-                } else if (preg_match('/\A([^\/]+)\/+(.*)\z/', $m[2], $mm)) {
+                } else if (preg_match('/\A([^\/]+)\/++(.*)\z/', $m[2], $mm)) {
                     $dtname = urldecode($mm[1]);
                     $encattachment = $mm[2];
                 } else if (isset($req["dt"])) {
                     $dtname = $req["dt"];
                 }
-            } else if (preg_match('/\A(p|paper|sub|submission|final|)(\d+)-?([-A-Za-z0-9_]*)(?:|\.[^\/]+|\/+(.*))\z/', $path, $m)) {
+            } else if (preg_match('/\A(p|paper|sub|submission|final|)(\d+)(?:-(?!-))?([-A-Za-z0-9_]*+(?:\.(?=[0-9_])[-A-Za-z0-9_]*+(?=[.\/]))*+)(?:|\.[^\/]+|\/++(.*))\z/', $path, $m)) {
+                // Field names contain `.` only before a digit (`v_1.5`) or,
+                // in older names, before `_` (`d_1._pdf`), so other dotted
+                // components belong to the extension (`.tar.zst`).
                 $pidstr = $m[2];
                 $dtname = $m[3];
                 if ($dtname === "" && $m[1] === "" && isset($req["dt"])) {
@@ -119,12 +127,12 @@ class DocumentRequest extends MessageSet implements JsonSerializable {
                 if ($m[1] !== "") {
                     $base_dtname = $m[1] === "final" ? "final" : "paper";
                 }
-            } else if (preg_match('/\A([A-Za-z_][-A-Za-z0-9_]*?)?-?(\d+)(?:|\.[^\/]+|\/+(.*))\z/', $path, $m)) {
+            } else if (preg_match('/\A([A-Za-z_][-A-Za-z0-9_]*?)?-?(?<!\d)(\d+)(?:|\.[^\/]+|\/++(.*))\z/', $path, $m)) {
                 $pidstr = $m[2];
                 $dtname = $m[1];
                 $encattachment = $m[3] ?? null;
             } else if ($this->paperId === null
-                       && preg_match('/\A([^\/]+?)(?:|\.[^\/]+|\/+(.*)|)\z/', $path, $m)) {
+                       && preg_match('/\A(?|([^\/]++)\/++(.*)|([^\/][^\/.]*+)\.[^\/]++|([^\/]++))\z/', $path, $m)) {
                 $pidstr = "-2";
                 $dtname = $m[1];
                 $encattachment = $m[2] ?? null;
@@ -140,7 +148,21 @@ class DocumentRequest extends MessageSet implements JsonSerializable {
             }
         }
 
-        // parse options and filters
+        // `--` separates a document name from its filters, as in
+        // “paper1--stamp.pdf” or “paper1-appendix--stamp--render.png”
+        if (($ddpos = strpos($dtname, "--")) !== false) {
+            foreach (explode("--", substr($dtname, $ddpos + 2)) as $filtername) {
+                if (!($filter = FileFilter::find_by_name($this->conf, $filtername))) {
+                    $this->error_at("filter", "<0>Document filter ‘{:nonempty}’ not found", $filtername);
+                    return;
+                }
+                $this->filters[] = $filter;
+            }
+            $dtname = substr($dtname, 0, $ddpos);
+        }
+
+        // parse options and filters (if there are no `--` filters, `-` also
+        // introduces a filter, for compatibility with older filenames)
         $this->opt = $this->dtype = null;
         while ($dtname !== "" && $this->dtype === null) {
             if ((str_starts_with($dtname, "comment-")
@@ -152,15 +174,12 @@ class DocumentRequest extends MessageSet implements JsonSerializable {
                 $this->dtype = DTYPE_COMMENT;
                 break;
             }
-            if (($dtnum = stoi($dtname)) !== null) {
-                $this->opt = $this->conf->option_by_id($dtnum);
-            } else if ($this->paperId >= 0) {
-                $this->opt = $this->conf->options()->find($dtname);
-            } else {
-                $this->opt = $this->conf->options()->find_nonpaper($dtname);
-            }
-            if ($this->opt !== null) {
+            if (($opt = self::parse_option($this->conf, $dtname, $this->paperId))) {
+                $this->opt = $opt;
                 $this->dtype = $this->opt->id;
+                break;
+            }
+            if ($ddpos !== false) {
                 break;
             }
             $filter = null;
@@ -180,12 +199,13 @@ class DocumentRequest extends MessageSet implements JsonSerializable {
             }
         }
 
-        // if nothing found, use the base
+        // if nothing found, use the base (paper or final, always exists)
         if ($this->dtype === null && $dtname === "") {
             $this->opt = $this->conf->options()->find($base_dtname);
             $this->dtype = $this->opt->id;
-        } else if ($this->dtype === null) {
-            $this->error_at("dt", "<0>Document class ‘{$dtname}’ not found");
+        } else if ($this->dtype === null
+                   && (!$want_path || !$this->parse_field_filename($this->req_filename))) {
+            $this->error_at("dt", "<0>Document type not found");
             return;
         }
 
@@ -225,20 +245,27 @@ class DocumentRequest extends MessageSet implements JsonSerializable {
                 }
             }
             if ($this->attachment) {
-                $this->req_filename = "[{$n} attachment {$this->attachment}]";
+                $this->req_filename = "[{$n} file {$this->attachment}]";
             } else {
                 $this->req_filename = "[{$n}]";
             }
         }
 
         if ($this->dtype === null
-            || ($this->opt && $this->opt->nonpaper) !== ($this->paperId < 0)) {
+            || ($this->opt && $this->opt->nonpaper) !== ($this->paperId < 0)
+            || ($this->opt && !$this->opt->has_document())) {
             $this->error_at("doc", "<0>Document ‘{$this->req_filename}’ not found");
             return;
         }
 
         // look up paper
-        if ($this->paperId < 0) {
+        $potential_prow = null;
+        if ($req && $req instanceof Qrequest) {
+            $potential_prow = $req->paper();
+        }
+        if ($potential_prow && $potential_prow->paperId === $this->paperId) {
+            $this->prow = $potential_prow;
+        } else if ($this->paperId < 0) {
             $this->prow = PaperInfo::make_placeholder($this->conf, -2);
         } else {
             $this->prow = $this->conf->paper_by_id($this->paperId, $viewer);
@@ -247,11 +274,88 @@ class DocumentRequest extends MessageSet implements JsonSerializable {
         // check document permission
         if (($fr = $this->perm_view_document())) {
             $fr->append_to($this, $want_path ? "doc" : null, 2);
-            if (isset($fr["permission"])) {
+            if (isset($fr["scope"])) {
+                $this->_error_status = 403;
+                $this->_error_scope = $fr["scope"];
+            } else if (isset($fr["permission"])) {
                 $this->_error_status = 403;
             }
         }
     }
+
+    /** Parse `$fn` as a filename chosen by a document’s field (see
+     * `PaperOption::export_filename_for`). As in other names, `--` before
+     * the extension introduces filters, except in attachment names (which
+     * contain `/`); the fields parse the name without its filters. Return
+     * true if some field accepts it.
+     * @param string $fn
+     * @return bool
+     * @suppress PhanAccessReadOnlyProperty */
+    private function parse_field_filename($fn) {
+        $this->paperId = $this->opt = $this->dtype = null;
+        $this->linkid = $this->attachment = null;
+        $this->filters = [];
+
+        [$base, $ext] = DocumentInfo::split_extension($fn);
+        $filters = [];
+        if (strpos($base, "/") === false
+            && ($ddpos = strpos($base, "--")) !== false) {
+            foreach (explode("--", substr($base, $ddpos + 2)) as $filtername) {
+                if (!($filter = FileFilter::find_by_name($this->conf, $filtername))) {
+                    return false;
+                }
+                $filters[] = $filter;
+            }
+            $fn = substr($base, 0, $ddpos) . $ext;
+        }
+
+        foreach ($this->conf->options()->document_fields() as $opt) {
+            if (($x = $opt->parse_export_filename($fn)) !== null
+                && is_int($x["pid"] ?? null)
+                && (!isset($x["attachment"]) || is_string($x["attachment"]))) {
+                $this->paperId = $x["pid"];
+                $this->attachment = $x["attachment"] ?? null;
+                $this->opt = $opt;
+                $this->dtype = $opt->id;
+                $this->filters = $filters;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** @param int|string $dtname
+     * @param ?int $pid
+     * @return ?PaperOption */
+    static function parse_option(Conf $conf, $dtname, $pid = null) {
+        if (is_int($dtname)) {
+            return $conf->option_by_id($dtname);
+        } else if (($dtnum = stoi($dtname)) !== null) {
+            return $conf->option_by_id($dtnum);
+        }
+        $opt = null;
+        if ($pid === null || $pid >= -1) {
+            $opt = $conf->options()->find($dtname);
+        }
+        if (($pid === null && !$opt) || $pid === -2) {
+            $opt = $conf->options()->find_nonpaper($dtname);
+        }
+        return $opt;
+    }
+
+    /** @param int|string $dtname
+     * @param ?int $pid
+     * @return ?int */
+    static function parse_doctype(Conf $conf, $dtname, $pid = null) {
+        if ($dtname === "comment" || stoi($dtname) === DTYPE_COMMENT) {
+            return DTYPE_COMMENT;
+        } else if (($opt = self::parse_option($conf, $dtname, $pid))
+                   && $opt->has_document()) {
+            return $opt->id;
+        }
+        return null;
+    }
+
 
     /** @param string $dtname
      * @param 0|1|2 $reqtype
@@ -295,6 +399,9 @@ class DocumentRequest extends MessageSet implements JsonSerializable {
     private function perm_view_document() {
         $viewer = $this->viewer;
         if ($this->paperId < 0) {
+            if (($fr = $viewer->perm_scope_allows(TokenScope::S_DOC_READ))) {
+                return $fr;
+            }
             $vis = $this->opt->visibility();
             if (($vis === PaperOption::VIS_ADMIN && !$viewer->privChair)
                 || ($vis !== PaperOption::VIS_SUB && !$viewer->isPC)) {
@@ -314,7 +421,12 @@ class DocumentRequest extends MessageSet implements JsonSerializable {
     /** @return ?FailureReason
      * @suppress PhanAccessReadOnlyProperty */
     private function perm_view_comment_document() {
-        $doc_crow = $cmtid = null;
+        // check document read scope before checking whether document exists
+        if (($fr = $this->viewer->perm_scope_allows(TokenScope::S_DOC_READ, $this->prow))) {
+            return $fr;
+        }
+        // find document
+        $cmtid = $doc = $dcrow = null;
         if (str_starts_with($this->linkid, "cx")
             && !str_ends_with($this->linkid, "response")) {
             $cmtid = stoi(substr($this->linkid, 2));
@@ -322,65 +434,92 @@ class DocumentRequest extends MessageSet implements JsonSerializable {
         foreach ($this->prow->viewable_comment_skeletons($this->viewer) as $crow) {
             if ($crow->unparse_html_id() === $this->linkid
                 || $crow->commentId === $cmtid) {
-                $doc_crow = $crow;
+                $doc = $crow->attachments()->document_by_filename($this->attachment);
+                $dcrow = $crow;
                 break;
             }
         }
-        if ($doc_crow
-            && ($xdoc = $doc_crow->attachments()->document_by_filename($this->attachment))) {
-            $this->doc = $xdoc;
-            return null;
+        if (!$doc) {
+            return $this->prow->failure_reason(["notFound" => true, "documentNotFound" => $this->req_filename]);
         }
-        return $this->prow->failure_reason(["documentNotFound" => $this->req_filename]);
+        // documents on author comments are subject to “can read submitted
+        // documents” track
+        if (($dcrow->commentType & CommentInfo::CTM_BYAUTHOR) !== 0
+            && ($whynot = $this->viewer->perm_view_paper($this->prow, true, $this->paperId))) {
+            return $whynot;
+        }
+        $this->doc = $doc;
+        return null;
     }
 
-
-    /** @return list<MessageItem> */
-    function message_list() {
-        $this->apply_fmt($this->conf);
-        return parent::message_list();
-    }
 
     /** @return int */
-    function error_status() {
+    function response_code() {
         return $this->has_error() ? $this->_error_status : 200;
     }
 
     /** @return JsonResult */
     function error_result() {
-        return JsonResult::make_message_list($this->_error_status, $this->message_list());
+        $jr = JsonResult::make_message_list($this->_error_status, $this->message_list());
+        if ($this->_error_scope) {
+            $jr->set_header($this->conf->www_authenticate_header("insufficient_scope", null, $this->_error_scope));
+        }
+        return $jr;
     }
 
 
     /** @return list<DocumentInfo> */
-    function history() {
+    function active() {
         if ($this->dtype < DTYPE_FINAL) {
             return $this->doc ? [$this->doc] : [];
         }
-        $docs = $this->prow->documents($this->dtype);
-        $this->history_nactive = count($docs);
-        if ($this->viewer->can_view_document_history($this->prow)) {
+        return $this->prow->documents($this->dtype);
+    }
+
+    /** @return list<DocumentInfo> */
+    function history() {
+        $docs = $this->active();
+        if ($this->active_count === null) {
+            $this->active_count = count($docs);
+        }
+        if ($this->dtype >= DTYPE_FINAL
+            && $this->viewer->can_view_document_history($this->prow)) {
             $active_docids = [];
             foreach ($docs as $doc) {
                 $active_docids[] = $doc->paperStorageId;
             }
-            $result = $this->conf->qe("select paperId, paperStorageId, timestamp, mimetype, sha1, filename, infoJson, size from PaperStorage where paperId=? and documentType=? and filterType is null and paperStorageId?A order by paperStorageId desc",
+            $ijo = $this->conf->sversion >= 335 ? ", infoJsonOverflow" : "";
+            $dfo = $this->conf->sversion >= 337 ? ", dflags" : "";
+            $result = $this->conf->qe("select paperId, paperStorageId, timestamp, timeReferenced, mimetype{$dfo}, sha1, filename, infoJson{$ijo}, size from PaperStorage where paperId=? and documentType=? and filterType is null and paperStorageId?A",
                 $this->prow->paperId, $this->dtype, $active_docids);
+            $inactive_docs = [];
             while (($doc = DocumentInfo::fetch($result, $this->conf, $this->prow))) {
-                $docs[] = $doc;
+                $inactive_docs[] = $doc;
             }
             Dbl::free($result);
+            usort($inactive_docs, function ($da, $db) {
+                $ta = $da->timeReferenced ?? $da->timestamp;
+                $tb = $db->timeReferenced ?? $db->timestamp;
+                return ($tb <=> $ta)
+                    ? : ($da->paperStorageId <=> $db->paperStorageId);
+            });
+            array_push($docs, ...$inactive_docs);
         }
         return $docs;
     }
 
     /** @return int */
-    function history_nactive() {
-        if ($this->history_nactive === null) {
-            $this->history();
+    function active_count() {
+        if ($this->active_count === null) {
+            if ($this->dtype < DTYPE_FINAL) {
+                $this->active_count = $this->doc ? 1 : 0;
+            } else {
+                $this->active_count = count($this->prow->documents($this->dtype));
+            }
         }
-        return $this->history_nactive;
+        return $this->active_count;
     }
+
 
     /** @param Qrequest $qreq */
     private function _apply_specific_version($qreq) {
@@ -428,17 +567,13 @@ class DocumentRequest extends MessageSet implements JsonSerializable {
 
         // check for errors
         $key = $docid ? "docid" : $hashkey;
-        if (!$doc) {
-            $this->error_at($key, "<0>Document version not found 1");
+        if (!$doc || $doc->documentType !== $this->dtype) {
+            $this->error_at($key, "<0>Document version not found");
             $this->cacheable = false; // version might appear later
             return;
         }
         if ($doc->filterType) {
-            $this->error_at($key, "<0>Document version not found 2");
-            return;
-        }
-        if ($doc->documentType !== $this->dtype) {
-            $this->error_at("dt", "<0>Version conflict");
+            $this->error_at($key, "<0>Document version not found");
             return;
         }
         if ($docid && $docid !== $doc->paperStorageId) {
@@ -451,7 +586,7 @@ class DocumentRequest extends MessageSet implements JsonSerializable {
         }
         if (!$this->viewer->can_view_document_history($this->prow)
             && !$doc->is_active()) {
-            $this->error_at($key, "<0>Document version not found 3");
+            $this->error_at($key, "<0>Document version not found");
             $this->cacheable = false; // user might gain ability to see history
             return;
         }
@@ -530,6 +665,11 @@ class DocumentRequest extends MessageSet implements JsonSerializable {
             if (!$this->doc) {
                 $this->error_at("doc", "<0>Document not found");
             }
+        }
+        if ($this->doc && $this->doc->is_blocked()) {
+            $this->error_at("doc", "<0>Document unavailable");
+            $this->_error_status = 403;
+            $this->doc = null;
         }
         return $this->doc;
     }

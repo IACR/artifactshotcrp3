@@ -79,10 +79,8 @@ class CheckInvariants_Batch {
 
     /** @return int */
     private function method_level(ReflectionMethod $m) {
-        if (PHP_MAJOR_VERSION >= 8) {
-            foreach ($m->getAttributes("ConfInvariantLevel") ?? [] as $attr) {
-                return $attr->newInstance()->level;
-            }
+        foreach ($m->getAttributes("ConfInvariantLevel") ?? [] as $attr) {
+            return $attr->newInstance()->level;
         }
         return 0;
     }
@@ -225,6 +223,11 @@ class CheckInvariants_Batch {
             $this->fix_whitespace();
             $ic->resolve_problem("user_whitespace");
         }
+        if ($ic->has_problem("user_nonascii") && $this->want_fix("user_nonascii")) {
+            $this->report_fix("nonascii cflag");
+            $this->fix_user_nonascii();
+            $ic->resolve_problem("user_nonascii");
+        }
         if ($ic->has_problem("reviewNeedsSubmit") && $this->want_fix("reviews")) {
             $this->report_fix("reviewNeedsSubmit");
             $this->fix_reviewNeedsSubmit();
@@ -275,14 +278,16 @@ class CheckInvariants_Batch {
     }
 
     private function fix_document_match() {
-        $result = $this->conf->qe("select * from PaperStorage where paperStorageId>1 and size<0");
+        $result = $this->conf->qe("select * from PaperStorage where paperStorageId>1 and size=-1");
         while (($doc = DocumentInfo::fetch($result, $this->conf))) {
             $doc->size();
         }
         $result->close();
 
-        $this->conf->qe("update Paper p join PaperStorage s on (s.paperId=p.paperId and s.paperStorageId=p.paperStorageId) set p.size=s.size where p.size<0 and p.finalPaperStorageId<=1");
-        $this->conf->qe("update Paper p join PaperStorage s on (s.paperId=p.paperId and s.paperStorageId=p.finalPaperStorageId) set p.size=s.size where p.size<0 and p.finalPaperStorageId>1");
+        // PaperStorage is authoritative (for instance, a request might
+        // complete a placeholder, but fail before updating Paper)
+        $this->conf->qe("update Paper p join PaperStorage s on (s.paperId=p.paperId and s.paperStorageId=p.paperStorageId) set p.sha1=s.sha1, p.size=s.size, p.mimetype=s.mimetype, p.timestamp=s.timestamp where p.finalPaperStorageId<=1 and (p.sha1!=s.sha1 or p.size!=s.size or p.mimetype!=s.mimetype or p.timestamp!=s.timestamp)");
+        $this->conf->qe("update Paper p join PaperStorage s on (s.paperId=p.paperId and s.paperStorageId=p.finalPaperStorageId) set p.sha1=s.sha1, p.size=s.size, p.mimetype=s.mimetype, p.timestamp=s.timestamp where p.finalPaperStorageId>1 and (p.sha1!=s.sha1 or p.size!=s.size or p.mimetype!=s.mimetype or p.timestamp!=s.timestamp)");
     }
 
     private function fix_reviewNeedsSubmit() {
@@ -320,6 +325,7 @@ class CheckInvariants_Batch {
     private function fix_roles() {
         $this->conf->qe("update ContactInfo set roles=roles&? where (roles&~?)!=0",
             Contact::ROLE_DBMASK, Contact::ROLE_DBMASK);
+        (new UpdateSchema($this->conf))->v332_listed_unlisted_pc();
     }
 
     private function fix_cdbroles() {
@@ -452,8 +458,31 @@ class CheckInvariants_Batch {
         $result->close();
     }
 
+    function fix_user_nonascii() {
+        $this->conf->qe("lock tables ContactInfo write");
+        $add = $rem = [];
+        $result = $this->conf->qe("select contactId, firstName, lastName, affiliation, cflags from ContactInfo");
+        while (($row = $result->fetch_row())) {
+            $wantf = !is_usascii($row[1] . $row[2] . $row[3]);
+            $cflags = (int) $row[4];
+            if ($wantf && ($cflags & Contact::CF_NEANONASCII) === 0) {
+                $add[] = (int) $row[0];
+            } else if (!$wantf && ($cflags & Contact::CF_NEANONASCII) !== 0) {
+                $rem[] = (int) $row[0];
+            }
+        }
+        $result->close();
+        if (!empty($add)) {
+            $this->conf->qe("update ContactInfo set cflags=cflags|? where contactId?a", Contact::CF_NEANONASCII, $add);
+        }
+        if (!empty($rem)) {
+            $this->conf->qe("update ContactInfo set cflags=cflags&~? where contactId?a", Contact::CF_NEANONASCII, $rem);
+        }
+        $this->conf->qe("unlock tables");
+    }
+
     static function list_fixes() {
-        return prefix_word_wrap("", "PROBLEMs for `--fix` include summary, autosearch, inactive, document-match, whitespace, reviews, roles, and cdbroles.", 0);
+        return prefix_word_wrap("", "PROBLEMs for `--fix` include summary, autosearch, inactive, document-match, whitespace, reviews, roles, user_nonascii, cdbroles, authors, and unnamed_authors.", 0);
     }
 
     /** @return CheckInvariants_Batch */

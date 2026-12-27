@@ -9,19 +9,21 @@ class Status_Assignable extends Assignable {
     public $_withdrawn;
     /** @var ?string */
     public $_withdraw_reason;
+    /** @var ?int */
+    public $_time_submitted_reviewable;
     /** @var ?bool */
     public $_notify;
     /** @param int $pid
      * @param ?int $submitted
      * @param ?int $withdrawn
      * @param ?string $withdraw_reason
-     * @param ?bool $notify */
-    function __construct($pid, $submitted = null, $withdrawn = null, $withdraw_reason = null, $notify = null) {
+     * @param ?int $tsr */
+    function __construct($pid, $submitted = null, $withdrawn = null, $withdraw_reason = null, $tsr = null) {
         $this->pid = $pid;
         $this->_submitted = $submitted;
         $this->_withdrawn = $withdrawn;
         $this->_withdraw_reason = $withdraw_reason;
-        $this->_notify = $notify;
+        $this->_time_submitted_reviewable = $tsr;
     }
     /** @return string */
     function type() {
@@ -52,14 +54,10 @@ class WithdrawVotesAssigner implements AssignmentPreapplyFunction {
                 $wpids[] = $pid;
             }
         }
-        if (empty($wpids)) {
+        if (empty($wpids)
+            || ($tag_re = $state->conf->tags()->votish_tag_regex()) === null) {
             return;
         }
-        $ltre = [];
-        foreach ($state->conf->tags()->entries_having(TagInfo::TFM_VOTES) as $ti) {
-            $ltre[] = $ti->tag_regex();
-        }
-        $tag_re = '{\A(?:\d+~|)(?:' . join("|", $ltre) . ')\z}i';
         foreach ($wpids as $pid) {
             foreach ($state->query(new Tag_Assignable($pid, null)) as $x) {
                 if (preg_match($tag_re, $x->ltag)) {
@@ -77,13 +75,20 @@ class Status_AssignmentParser extends UserlessAssignmentParser {
         $this->xtype = $aj->type;
     }
     function allow_paper(PaperInfo $prow, AssignmentState $state) {
-        return $state->user->can_manage($prow)
-            || $prow->has_author($state->user);
+        if ($state->user->can_manage($prow)) {
+            return true;
+        } else if (!$prow->has_author($state->user)) {
+            return false;
+        } else if (($fr = $state->user->perm_allow_edit_paper($prow))) {
+            $state->paper_error($fr);
+            return false;
+        }
+        return true;
     }
     static function load_status_state(AssignmentState $state) {
         if ($state->mark_type("status", ["pid"], "Status_Assigner::make")) {
             foreach ($state->prows() as $prow) {
-                $state->load(new Status_Assignable($prow->paperId, (int) $prow->timeSubmitted, (int) $prow->timeWithdrawn, $prow->withdrawReason));
+                $state->load(new Status_Assignable($prow->paperId, (int) $prow->timeSubmitted, (int) $prow->timeWithdrawn, $prow->withdrawReason, (int) $prow->timeSubmittedReviewable));
             }
         }
     }
@@ -111,8 +116,10 @@ class Status_AssignmentParser extends UserlessAssignmentParser {
                     $state->callable("WithdrawVotesAssigner")->add_paper($prow);
                 }
             }
-            $r = $req["withdraw_reason"];
-            if ((string) $r !== ""
+            // see also PaperStatus::_prepare_withdraw
+            $r = convert_to_utf8((string) $req["withdraw_reason"]);
+            $r = UnicodeHelper::utf8_truncate_invalid(substr($r, 0, 1024));
+            if ($r !== ""
                 && $state->user->can_withdraw_paper($prow)) {
                 $res->_withdraw_reason = $r;
             }
@@ -167,10 +174,12 @@ class Status_AssignmentParser extends UserlessAssignmentParser {
                                   AssignmentState $state) {
         $prow->set_prop("timeWithdrawn", $res->_withdrawn);
         $prow->set_prop("timeSubmitted", $res->_submitted);
+        $prow->set_prop("timeSubmittedReviewable", $res->_time_submitted_reviewable);
         $pstatus = new PaperStatus($state->user);
         $j = (object) ["submitted" => true, "draft" => false, "withdrawn" => false];
         if ($pstatus->prepare_save_paper_json($j, $prow)) {
             $res->_submitted = $prow->timeSubmitted;
+            $res->_time_submitted_reviewable = $prow->timeSubmittedReviewable;
         } else {
             foreach ($pstatus->message_list() as $mi) {
                 if ($mi->message !== "")
@@ -189,6 +198,9 @@ class Status_Assigner extends Assigner {
     }
     static function make(AssignmentItem $item, AssignmentState $state) {
         return new Status_Assigner($item, $state);
+    }
+    function about() {
+        return SearchTerm::ABOUT_SUB;
     }
     private function status_html($type) {
         if ($this->item->get($type, "_withdrawn")) {
@@ -225,7 +237,14 @@ class Status_Assigner extends Assigner {
         $old_submitted = $this->item->pre("_submitted");
         $withdrawn = $this->item["_withdrawn"];
         $old_withdrawn = $this->item->pre("_withdrawn");
-        $aset->stage_qe("update Paper set timeSubmitted=?, timeWithdrawn=?, withdrawReason=? where paperId=?", $submitted, $withdrawn, $this->item["_withdraw_reason"], $this->pid);
+        $qf = ["timeSubmitted=?", "timeWithdrawn=?", "withdrawReason=?"];
+        $qv = [$submitted, $withdrawn, $this->item["_withdraw_reason"]];
+        if ($this->item["_time_submitted_reviewable"] !== $this->item->pre("_time_submitted_reviewable")) {
+            $qf[] = "timeSubmittedReviewable=?";
+            $qv[] = $this->item["_time_submitted_reviewable"];
+        }
+        $qv[] = $this->pid;
+        $aset->stage_qe("update Paper set " . join(", ", $qf) . " where paperId=?", ...$qv);
         if (($withdrawn > 0) !== ($old_withdrawn > 0)) {
             $aset->user->log_activity($withdrawn > 0 ? "Paper withdrawn" : "Paper revived", $this->pid);
         } else if (($submitted > 0) !== ($old_submitted > 0)) {
@@ -239,8 +258,16 @@ class Status_Assigner extends Assigner {
                 $aset->conf->update_paperacc_setting(min($vals));
             }, 0);
         }
-        if ($withdrawn > 0 && $old_withdrawn <= 0 && ($this->item["_notify"] ?? true)) {
-            $aset->register_cleanup_function("withdraw {$this->pid}", [$this, "notify_for_withdraw"]);
+        if ($withdrawn > 0 && $old_withdrawn <= 0) {
+            if ($this->item["_notify"] ?? true) {
+                $aset->register_cleanup_function("withdraw {$this->pid}", [$this, "notify_for_withdraw"]);
+            }
+            foreach ($aset->conf->options() as $opt) {
+                if ($opt->reset_on_withdraw()) {
+                    $aset->register_cleanup_function("reset_options_on_withdraw", [$this, "reset_options_on_withdraw"], $this->pid);
+                    break;
+                }
+            }
         }
     }
 
@@ -254,7 +281,7 @@ class Status_Assigner extends Assigner {
             "prow" => $prow,
             "reason" => $reason,
             "adminupdate" => $tmpl === "@adminwithdraw",
-            "combination_type" => 1
+            "combination_type" => HotCRPMailer::COMBINE_PAPER
         ];
 
         // email contact authors
@@ -265,7 +292,7 @@ class Status_Assigner extends Assigner {
         // email reviewers
         foreach ($prow->reviewers_as_display() as $minic) {
             if (!in_array($minic->contactId, $sent, true)
-                && $minic->following_reviews($prow, CommentInfo::CT_TOPIC_PAPER)
+                && $minic->following_reviews($prow, -1)
                 && ($p = HotCRPMailer::prepare_to($minic, "@withdrawreviewer", $rest))) {
                 if (!$minic->can_view_review_identity($prow, null)) {
                     $p->unique_preparation = true;
@@ -288,5 +315,14 @@ class Status_Assigner extends Assigner {
         }
 
         HotCRPMailer::send_combined_preparations($preps);
+    }
+
+    function reset_options_on_withdraw(AssignmentSet $aset, $pids) {
+        $oids = [];
+        foreach ($aset->conf->options() as $opt) {
+            if ($opt->reset_on_withdraw())
+                $oids[] = $opt->id;
+        }
+        $aset->conf->qe("delete from PaperOption where paperId?a and optionId?a", $pids, $oids);
     }
 }

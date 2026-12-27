@@ -10,6 +10,8 @@ class Sf_Setting {
     public $type;
     public $description;
     public $display;
+    /** @var ?string */
+    public $page_group;
     public $visibility;
     public $required;
     public $exists_if;
@@ -21,6 +23,9 @@ class Sf_Setting {
     public $max;
     public $wordlimit;
     public $hard_wordlimit;
+    public $min_value;
+    public $max_value;
+    public $precision;
     public $max_submissions;
 
     /** @var ?int */

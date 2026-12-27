@@ -58,7 +58,7 @@ class Options_SettingParser extends SettingParser {
         $prow = PaperInfo::make_new($sv->user, null);
         $prow->set_prop("title", "Example paper");
         $prow->set_prop("authorInformation", "Author\tOne\tauthor1@example.com\t\nAuthor\tTwo\tauthor2@example.com\t\n" . Author::make_user($sv->user)->unparse_tabbed());
-        $this->pt = new PaperTable($sv->user, new Qrequest("GET"), $prow);
+        $this->pt = new PaperTable((new Qrequest("GET"))->set_user($sv->user), $prow);
         $this->pt->settings_mode = true;
     }
 
@@ -281,7 +281,8 @@ class Options_SettingParser extends SettingParser {
             $types = $this->conf->option_type_map();
             $curt = $types[$this->sfs->type];
             if (empty($conversions)) {
-                $content = htmlspecialchars($curt->title) . Ht::hidden("sf/{$this->ctr}/type", $curt->name);
+                $content = htmlspecialchars($curt->title ?? $curt->name)
+                    . Ht::hidden("sf/{$this->ctr}/type", $curt->name);
             } else {
                 $sel = [$curt->name => $curt->title, "_sep" => null];
                 foreach ($types as $t) {
@@ -300,11 +301,7 @@ class Options_SettingParser extends SettingParser {
             "class" => "w-entry-text need-tooltip",
             "data-tooltip-info" => "settings-sf",
             "data-tooltip-type" => "focus",
-            "feedback_items" => make_array(
-                ...$sv->message_list_at("sf/{$this->ctr}/values_text"),
-                ...$sv->message_list_at("sf/{$this->ctr}/values"),
-                ...$sv->message_list_at_prefix("sf/{$this->ctr}/values/")
-            )
+            "feedback_items" => [...$sv->message_list_for(["sf/{$this->ctr}/values_text", "sf/{$this->ctr}/values/*"])]
         ]);
     }
 
@@ -384,13 +381,13 @@ class Options_SettingParser extends SettingParser {
             echo MessageSet::feedback_html([MessageItem::marked_note("<0>This field always appears first on the submission form and cannot be deleted.")]);
         } else {
             echo '<span class="btnbox">',
-                Ht::button(Icons::ui_use("movearrow0"), ["class" => "btn-licon ui js-settings-sf-move move-up need-tooltip", "aria-label" => "Move up in display order"]),
-                Ht::button(Icons::ui_use("movearrow2"), ["class" => "btn-licon ui js-settings-sf-move move-down need-tooltip", "aria-label" => "Move down in display order"]),
+                Ht::button(Ht::make_licon("movearrow0"), ["class" => "btn-licon ui js-settings-sf-move move-up need-tooltip", "aria-label" => "Move up in display order"]),
+                Ht::button(Ht::make_licon("movearrow2"), ["class" => "btn-licon ui js-settings-sf-move move-down need-tooltip", "aria-label" => "Move down in display order"]),
                 '</span>';
             if ($this->sfs->option_id > 0) {
-                echo Ht::button(Icons::ui_use("trash"), ["class" => "btn-licon ui js-settings-sf-move delete need-tooltip", "aria-label" => "Delete", "data-exists-count" => $this->option_use_count($this->sfs->option_id)]);
+                echo Ht::button(Ht::make_licon("trash"), ["class" => "btn-licon ui js-settings-sf-move delete need-tooltip", "aria-label" => "Delete", "data-exists-count" => $this->option_use_count($this->sfs->option_id)]);
             } else {
-                echo Ht::button(Icons::ui_use("trash"), ["class" => "btn-licon disabled need-tooltip", "aria-label" => "This intrinsic field cannot be deleted.", "tabindex" => -1]);
+                echo Ht::button(Ht::make_licon("trash"), ["class" => "btn-licon disabled need-tooltip", "aria-label" => "This intrinsic field cannot be deleted.", "tabindex" => -1]);
             }
         }
         echo "</div></div>";
@@ -421,12 +418,14 @@ class Options_SettingParser extends SettingParser {
             $this->pt->append_item(MessageItem::warning_note_at($io->formid, "<0>Read-only (not editable)"));
         } else if (strcasecmp($this->sfs->editable_if, "phase:review") === 0) {
             $this->pt->append_item(MessageItem::warning_note_at($io->formid, "<0>Editable in the review phase"));
-        } else if (strcasecmp($this->sfs->editable_if, "phase:final") !== 0) {
+        } else if (strcasecmp($this->sfs->editable_if, "phase:final") === 0) {
             $this->pt->append_item(MessageItem::warning_note_at($io->formid, "<0>Editable in the final-version phase"));
+        } else if ($io->deadline_exempt()) {
+            $this->pt->append_item(MessageItem::warning_note_at($io->formid, "<0>Editable on submissions matching ‘" . $this->sfs->editable_if . "’, regardless of submission deadlines"));
         } else {
-            $this->pt->append_item(MessageItem::warning_note_at("<0>Editable on submissions matching ‘" . $this->sfs->editable_if . "’"));
+            $this->pt->append_item(MessageItem::warning_note_at($io->formid, "<0>Editable on submissions matching ‘" . $this->sfs->editable_if . "’"));
         }
-        foreach ($sv->message_list_at_prefix("sf/{$ctr}/") as $mi) {
+        foreach ($sv->message_list_under("sf/{$ctr}", "/") as $mi) {
             $this->pt->append_item(new MessageItem($mi->status > 0 ? MessageSet::WARNING_NOTE : $mi->status, $io->formid, $mi->message));
         }
         $ei = $io->editable_condition();
@@ -460,7 +459,7 @@ class Options_SettingParser extends SettingParser {
             'has-fold fold2o ui-fold js-fold-focus hidden">';
         if ($this->sfs->option_id !== PaperOption::TITLEID) {
             echo '<div class="settings-draghandle ui-drag js-settings-drag" draggable="true" title="Drag to reorder fields">',
-                Icons::ui_use("move_handle_horizontal"),
+                Ht::make_icon("move_handle_horizontal", ["width" => "1em", "height" => "0.666em"]),
                 '</div>';
         }
 
@@ -502,7 +501,6 @@ class Options_SettingParser extends SettingParser {
             Ht::hidden("has_sf", 1),
             Ht::hidden("options_version", (int) $sv->conf->setting("options")),
             "\n\n";
-        Icons::stash_defs("movearrow0", "movearrow2", "trash", "move_handle_horizontal");
         Ht::stash_html('<div id="settings-sf-caption-name" class="hidden"><p>Field names should be short and memorable (they are used as search keywords).</p></div>', 'settings-sf-caption-name');
         Ht::stash_html('<div id="settings-sf-caption-values" class="hidden"><p>Enter choices one per line.</p></div>', 'settings-sf-caption-values');
         Ht::stash_html('<div id="settings-sf-caption-description" class="hidden"><p>Enter an HTML description for the submission form.</p></div>', 'settings-sf-caption-description');
@@ -565,7 +563,7 @@ class Options_SettingParser extends SettingParser {
     static function make_types_json($tmap) {
         $typelist = [];
         foreach ($tmap as $sf) {
-            $j = ["name" => $sf->name, "title" => $sf->title];
+            $j = ["name" => $sf->name, "title" => $sf->title ?? $sf->name];
             if (!empty($sf->placeholders)) {
                 $j["placeholders"] = $sf->placeholders;
             }
@@ -574,6 +572,18 @@ class Options_SettingParser extends SettingParser {
         return $typelist;
     }
 
+
+    /** Return a key for detecting too-similar field names. Runs of ASCII
+     * punctuation and Unicode whitespace become single spaces; other
+     * characters, including non-ASCII punctuation, are significant. Compare
+     * keys with `SettingValues::icollator`.
+     * @param string $n
+     * @return string */
+    static function name_similarity_key($n) {
+        // See also `PaperOption::make_readable_formid`
+        $k = preg_replace('/(?:[\x00-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]|\p{Z})++/u', " ", $n);
+        return trim($k ?? $n);
+    }
 
     private function _apply_req_name(Si $si, Sf_Setting $sfs, SettingValues $sv) {
         $n = $sv->base_parse_req($si);
@@ -589,14 +599,39 @@ class Options_SettingParser extends SettingParser {
                 && (strcasecmp($n, "final") !== 0 || $sfs->option_id !== DTYPE_FINAL)
                 && (strcasecmp($n, "title") !== 0 || $sfs->option_id !== PaperOption::TITLEID)
                 && ((strcasecmp($n, "author") !== 0 && strcasecmp($n, "authors") !== 0) || $sfs->option_id !== PaperOption::AUTHORSID)) {
-                $sv->error_at($si, "<0>Field name ‘{$n}’ is reserved");
+                $sv->error_at($si, "<0>Field name ‘{}’ is reserved", $n);
                 $sv->inform_at($si, "<0>Please pick another name.");
+            }
+        } else if (preg_match('/\A(?:[_$]|[a-z][a-z0-9_:]*+\z)/', $n)
+                   && $n !== $sv->oldv("sf/{$si->name1}/name")) {
+            if ($n[0] === "_" || $n[0] === "\$") {
+                $sv->error_at($si->name, "<0>Field names cannot begin with ‘{}’", $n[0]);
+            } else {
+                $sv->error_at($si->name, "<0>Field name ‘{}’ is reserved", $n);
+                $sv->inform_at($si->name, "<0>Please pick a name with at least one space or capital letter.");
             }
         }
         $sv->save($si, $n);
-        if ($n !== "") {
-            $sv->error_if_duplicate_member($si->name0, $si->name1, $si->name2, "Field name");
+        if ($n === "") {
+            return;
         }
+        // error on identical or too-similar names
+        $collator = $sv->icollator();
+        $dup = $sv->find_duplicate_member($si->name0, $si->name1, $si->name2, function ($n0, $n1) use ($collator) {
+            return $collator->compare(self::name_similarity_key($n0), self::name_similarity_key($n1)) === 0;
+        });
+        if ($dup < 0) {
+            return;
+        }
+        $n2 = $sv->quiet_base_parse_req("sf/{$dup}/name");
+        // backward compat: don’t error on similar names already in database
+        if ($n !== $n2
+            && $n === $sv->oldv("sf/{$si->name1}/name")
+            && $n2 === $sv->oldv("sf/{$dup}/name")) {
+            return;
+        }
+        $sv->error_at($si, $n === $n2 ? "<0>Field name ‘{:nonempty}’ is not unique" : "<0>Field names ‘{:nonempty}’ and ‘{:nonempty}’ are too similar", $n, $n2);
+        $sv->error_at("{$si->name0}{$dup}{$si->name2}");
     }
 
     private function _apply_req_type(Si $si, Sf_Setting $fs, SettingValues $sv) {
@@ -996,7 +1031,7 @@ class Options_SettingParser extends SettingParser {
             $sv->update("options_version", (int) $sv->conf->setting("options") + 1);
             $sv->request_validate($si);
             $sv->request_store_value($si);
-            $sv->mark_invalidate_caches(["options" => true]);
+            $sv->mark_invalidate_caches("options");
             foreach ($this->_delete_optionids as $oid) {
                 if (($opt = $sv->conf->option_by_id($oid))
                     && $opt->has_document()) {
@@ -1039,6 +1074,14 @@ class Options_SettingParser extends SettingParser {
             $this->_apply_req_values_text($si, $fs, $sv);
             return true;
         }
+        if ($si->name2 === "/page_group") {
+            $pg = $sv->base_parse_req($si);
+            if (($pg ?? "") !== "" && !PaperOption::valid_page_group($pg)) {
+                $sv->error_at($si, "<0>Page group names must start with a lowercase letter and contain only lowercase letters and digits");
+            }
+            $sv->save($si, $pg);
+            return true;
+        }
         if ($si->name2 === "/values") {
             $this->_apply_req_values($si, $fs, $sv);
             return true;
@@ -1073,7 +1116,7 @@ class Options_SettingParser extends SettingParser {
             }
         }
         $sv->conf->save_setting("__sf_condition_recursion", null);
-        $sv->mark_invalidate_caches(["autosearch" => true]);
+        $sv->mark_invalidate_caches("autosearch");
     }
 
 

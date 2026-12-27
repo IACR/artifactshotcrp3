@@ -25,9 +25,16 @@ class Assign_Page {
         $this->ms = new MessageSet;
     }
 
-    function error_exit(...$mls) {
+    /** @return never
+     * @throws PageCompletion */
+    function error_exit(FailureReason $perm) {
+        Navigation::http_response_code($perm->response_code($this->user));
+        if (!$perm->secondary || $this->conf->saved_messages_status() < 2) {
+            $perm->set("expand", true);
+            $perm->set("listViewable", $this->user->is_author() || $this->user->is_reviewer());
+            $this->conf->feedback_msg($perm->message_list());
+        }
         PaperTable::print_header($this->pt, $this->qreq, true);
-        $this->conf->feedback_msg(...$mls);
         $this->qreq->print_footer();
         throw new PageCompletion;
     }
@@ -38,14 +45,17 @@ class Assign_Page {
             $this->qreq->set_paper($pr->prow);
             $this->prow = $pr->prow;
             if (($whynot = $this->user->perm_request_review($this->prow, null, false))) {
-                $this->pt = new PaperTable($this->user, $this->qreq, $this->prow);
+                $this->pt = new PaperTable($this->qreq, $this->prow);
                 throw $whynot;
             }
         } catch (Redirection $redir) {
             throw $redir;
         } catch (FailureReason $perm) {
-            $perm->set("expand", true);
-            $this->error_exit($perm->message_list());
+            $this->error_exit($perm);
+        }
+        // check for garbage in path
+        if ((string) $this->qreq->path_component(0) !== "") {
+            $this->error_exit(new FailureReason($this->conf, ["invalidPath" => $this->qreq->path_component(0)]));
         }
     }
 
@@ -116,14 +126,14 @@ class Assign_Page {
         $ok = $aset->execute();
         $aset->feedback_msg(AssignmentSet::FEEDBACK_ASSIGN);
         if ($ok) {
-            $this->conf->redirect_self($this->qreq);
+            $this->qreq->redirect_self();
         }
     }
 
     /** @return never
      * @throws Redirection */
     private function redirect_requestreview() {
-        $this->conf->redirect_self($this->qreq, ["email" => null, "given_name" => null, "family_name" => null, "affiliation" => null, "round" => null, "reason" => null, "override" => null, "denyreview" => null, "retractreview" => null, "undeclinereview" => null]);
+        $this->qreq->redirect_self(["email" => null, "given_name" => null, "family_name" => null, "affiliation" => null, "round" => null, "reason" => null, "override" => null, "denyreview" => null, "retractreview" => null, "undeclinereview" => null]);
     }
 
     function handle_requestreview() {
@@ -299,9 +309,8 @@ class Assign_Page {
             }
         }
         echo '</li>';
-        if ((string) $rrow->reason !== ""
-            && $rrow->reason !== "request denied by chair") {
-            echo '<li class="mb-0-last-child">', Ht::format0("reason: " . $rrow->reason), '</li>';
+        if (($r = $rrow->viewable_reason($this->user, $this->prow, true)) !== null) {
+            echo '<li class="mb-0-last-child">', Ht::format0("reason: " . $r), '</li>';
         }
         echo '</ul></div>';
     }
@@ -328,8 +337,10 @@ class Assign_Page {
             if ($rrow->contactId !== $this->user->contactId
                 && $this->user->privChair
                 && $this->user->allow_admin($this->prow)) {
-                $actas = ' ' . Ht::link(Ht::img("viewas.png", "[Act as]", ["title" => "Become user"]),
-                    $this->prow->reviewurl(["actas" => $rrowid->email]));
+                $actast = "Act as " . $this->user->reviewer_text_for($rrowid);
+                $actas = " " . Ht::link(Ht::make_icon("viewas", ["class" => "viewas-icon"]),
+                    $this->prow->reviewurl(["actas" => $rrowid->email]),
+                    ["title" => $actast, "aria-label" => $actast]);
             }
         } else {
             $name = Text::nameo_h($rrowid, NAME_P);
@@ -367,10 +378,11 @@ class Assign_Page {
             || ($rrow->reviewType !== REVIEW_REFUSAL
                 && $this->user->contactId > 0
                 && $rrow->requestedBy == $this->user->contactId)) {
-            echo Ht::form($this->conf->hoturl("=assign", [
+            echo $this->conf->hotform("=assign", [
                     "p" => $this->prow->paperId, "action" => "managerequest",
-                    "email" => $rrowid->email, "round" => $rrow->reviewRound
-                ]), ["class" => "fx"]);
+                    "email" => $rrowid->email,
+                    "round" => $this->conf->round_name_argument($rrow->reviewRound)
+                ], ["class" => "fx"]);
             if (!isset($rrow->contactId) || !$rrow->contactId) {
                 echo Ht::hidden("given_name", $rrowid->firstName),
                     Ht::hidden("family_name", $rrowid->lastName),
@@ -462,7 +474,8 @@ class Assign_Page {
         echo '</div>'; // .pctbname
         if ($potconf) {
             echo '<div class="pcconfmatch need-tooltip" data-tooltip-class="gray" data-tooltip="',
-                str_replace('"', '&quot;', $potconf->tooltip_html($this->prow)),
+                // NB double-escaping required!
+                Ht::escape_attr($potconf->tooltip_html($this->prow)),
                 '">', $potconf->description_html(), '</div>';
         }
 
@@ -472,13 +485,9 @@ class Assign_Page {
         if ($ac->rev === 0) {
             echo "0 reviews";
         } else {
-            echo '<a class="q" href="',
-                $this->conf->hoturl("search", "q=re:" . urlencode($pc->email)), '">',
-                plural($ac->rev, "review"), "</a>";
+            echo $this->conf->hotlink(plural($ac->rev, "review"), "search", ["q" => "re:{$pc->email}"], ["class" => "q"]);
             if ($ac->pri && $ac->pri < $ac->rev) {
-                echo '&nbsp; (<a class="q" href="',
-                    $this->conf->hoturl("search", "q=pri:" . urlencode($pc->email)),
-                    "\">{$ac->pri} primary</a>)";
+                echo "&nbsp; (", $this->conf->hotlink("{$ac->pri} primary", "search", ["q" => "pri:{$pc->email}"], ["class" => "q"]), ")";
             }
         }
         echo "</div></div></div>\n"; // .pctbnrev .ctelti .ctelt
@@ -487,7 +496,7 @@ class Assign_Page {
     function print() {
         $prow = $this->prow;
         $user = $this->user;
-        $this->pt = new PaperTable($user, $this->qreq, $prow);
+        $this->pt = new PaperTable($this->qreq, $prow);
         $this->pt->resolve_review(false);
         $this->allow_view_authors = $user->allow_view_authors($prow);
         PaperTable::print_header($this->pt, $this->qreq);
@@ -498,7 +507,7 @@ class Assign_Page {
         // reviewer information
         $t = $this->pt->review_table();
         if ($t !== "") {
-            echo '<div class="pcard revcard">',
+            echo '<div class="pcard s-review">',
                 '<h2 class="revcard-head" id="current-reviews">Current reviews</h2>',
                 '<div class="revpcard-body">', $t, '</div></div>';
         }
@@ -528,7 +537,7 @@ class Assign_Page {
         });
 
         if (!empty($requests)) {
-            echo '<div class="pcard revcard">',
+            echo '<div class="pcard s-review">',
                 '<h2 class="revcard-head" id="review-requests">Review requests</h2>',
                 '<div class="revcard-body"><div class="ctable-wide">';
             foreach ($requests as $req) {
@@ -542,10 +551,10 @@ class Assign_Page {
             $acs = AssignmentCountSet::load($user, AssignmentCountSet::HAS_REVIEW);
 
             // PC conflicts row
-            echo '<div class="pcard revcard">',
+            echo '<div class="pcard s-review">',
                 '<h2 class="revcard-head" id="pc-assignments">PC assignments</h2>',
                 '<div class="revcard-body">',
-                Ht::form($this->conf->hoturl("=assign", "p=$prow->paperId"), [
+                $this->conf->hotform("=assign", ["p" => $prow->paperId], [
                     "id" => "f-pc-assignments",
                     "class" => "need-unload-protection need-diff-check",
                     "data-differs-toggle" => "paper-alert"
@@ -613,8 +622,8 @@ class Assign_Page {
         if (!$user->allow_admin($prow) && $this->conf->setting("extrev_chairreq")) {
             $req = "Propose external review";
         }
-        echo '<div class="pcard revcard">',
-            Ht::form($this->conf->hoturl("=assign", "p={$prow->paperId}"), ["novalidate" => true]),
+        echo '<div class="pcard s-review">',
+            $this->conf->hotform("=assign", ["p" => $prow->paperId], ["novalidate" => true]),
             "<h2 class=\"revcard-head\" id=\"external-reviews\">", $req, "</h2><div class=\"revcard-body\">";
 
         echo '<p class="w-text">', $this->conf->_i("external_review_request_description");
@@ -661,7 +670,7 @@ class Assign_Page {
         }
 
         // reason area
-        $null_mailer = new HotCRPMailer($this->conf);
+        $null_mailer = new HotCRPMailer($this->conf->root_user());
         $reqbody = $null_mailer->expand_template("requestreview");
         if ($reqbody && strpos($reqbody["body"], "REASON") !== false) {
             echo '<div class="f-i">',

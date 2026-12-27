@@ -1,24 +1,55 @@
 <?php
 // papersearch.php -- HotCRP class for searching for papers
-// Copyright (c) 2006-2025 Eddie Kohler; see LICENSE.
+// Copyright (c) 2006-2026 Eddie Kohler; see LICENSE.
 
 class SearchScope {
-    /** @var int */
-    public $pos1;
-    /** @var int */
-    public $pos2;
     /** @var ?SearchExpr */
     public $defkw;
     /** @var bool */
     public $defkw_error = false;
+    /** @var int */
+    public $depth;
+    /** @var list<null|SearchExpr|SearchCompilerOperator> */
+    public $stack = [];
+    /** @var ?SearchCompilerOperator */
+    public $opstack;
+    /** @var list<SearchTerm> */
+    public $out = [];
 
-    /** @param int $pos1
-     * @param int $pos2
-     * @param ?SearchExpr $defkw */
-    function __construct($pos1, $pos2, $defkw) {
-        $this->pos1 = $pos1;
-        $this->pos2 = $pos2;
+    /** @param ?SearchExpr $defkw
+     * @param int $depth */
+    function __construct($defkw, $depth) {
         $this->defkw = $defkw;
+        $this->depth = $depth;
+    }
+}
+
+class SearchCompilerOperator {
+    /** @var int */
+    public $kwpos1;
+    /** @var int */
+    public $pos2;
+    /** @var ?SearchTerm */
+    public $st;
+    /** @var int */
+    public $pos;
+    /** @var ?SearchCompilerOperator */
+    public $parent;
+    /** @var ?SearchCompilerOperator */
+    public $real_parent;
+
+    /** @param SearchExpr $sa
+     * @param int $pos
+     * @param ?SearchCompilerOperator $parent */
+    function __construct($sa, $pos, $parent) {
+        $this->kwpos1 = $sa->kwpos1;
+        $this->pos2 = $sa->pos2;
+        $this->st = SearchTerm::make_op($sa->op);
+        $this->pos = $pos;
+        $this->parent = $parent;
+        if ($parent) {
+            $this->real_parent = $parent->st ? $parent : $parent->real_parent;
+        }
     }
 }
 
@@ -31,201 +62,108 @@ class SearchStringContext {
     public $ppos2;
     /** @var int */
     public $depth;
+    /** @var ?int */
+    public $cost;
     /** @var ?SearchStringContext */
     public $parent;
+    /** @var ?SearchStringContext */
+    public $root;
 
-    /** @param string $q
+    /** @param ?string $q
      * @param int $ppos1
      * @param int $ppos2
      * @param ?SearchStringContext $parent */
-    function __construct($q, $ppos1, $ppos2, $parent) {
+    private function __construct($q, $ppos1, $ppos2, $parent) {
         $this->q = $q;
         $this->ppos1 = $ppos1;
         $this->ppos2 = $ppos2;
         $this->depth = $parent ? $parent->depth + 1 : 1;
         $this->parent = $parent;
+        $this->root = $parent ? $parent->root ?? $parent : null;
+    }
+
+    /** @param string $q
+     * @param ?SearchStringContext $skeleton
+     * @return SearchStringContext */
+    static function make($q, $skeleton = null) {
+        if (!$skeleton) {
+            return new SearchStringContext($q, 0, 0, null);
+        }
+        assert($skeleton->q === null);
+        $skeleton->q = $q;
+        return $skeleton;
+    }
+
+    /** @param int $pos1
+     * @param int $pos2
+     * @return SearchStringContext */
+    function child($pos1, $pos2) {
+        return new SearchStringContext(null, $pos1, $pos2, $this);
     }
 
     /** @param MessageItem $mi
      * @param int $pos1
      * @param int $pos2
-     * @param ?SearchStringContext $context
-     * @param string $base
      * @return list<MessageItem> */
-    static function expand($mi, $pos1, $pos2, $context, $base) {
-        $mi->pos1 = $pos1;
-        $mi->pos2 = $pos2;
+    function add_context($mi, $pos1, $pos2) {
         $mis = [$mi];
-        while ($context) {
-            $mi->context = $context->q;
+        $ssc = $this;
+        $skip = $this->depth > 5 ? $this->depth - 2 : -1;
+        while (true) {
+            if ($ssc->depth > $skip || $ssc->depth < 3) {
+                $mi->pos1 = $pos1;
+                $mi->pos2 = $pos2;
+                $mi->context = $ssc->q ? : "<empty>";
+            }
+            if (!$ssc->parent) {
+                break;
+            }
             $mi->nested_context = true;
             $mi = MessageItem::inform_at($mi->field, "");
-            $mi->landmark = "<5>→ <em>expanded from</em> ";
-            $mi->pos1 = $context->ppos1;
-            $mi->pos2 = $context->ppos2;
-            $mis[] = $mi;
-            $context = $context->parent;
+            $pos1 = $ssc->ppos1;
+            $pos2 = $ssc->ppos2;
+            $ssc = $ssc->parent;
+            if ($ssc->depth > $skip || $ssc->depth < 3) {
+                $mi->landmark = "→ expanded from";
+                $mis[] = $mi;
+            } else if ($ssc->depth === $skip) {
+                $mi->landmark = "→ (…". ($this->depth - 4) . " more expansions…)";
+                $mi->pos1 = -1;
+                $mi->context = "";
+                $mis[] = $mi;
+            }
         }
-        $mi->context = $base;
         return $mis;
     }
-}
 
-class SearchQueryInfo {
-    /** @var PaperSearch
-     * @readonly */
-    public $srch;
-    /** @var array<string,?list<string>> */
-    public $tables = [];
-    /** @var array<string,string> */
-    public $columns = [];
-    /** @var array<string,mixed> */
-    public $query_options = [];
-    /** @var int */
-    private $context = 0;
-    private $_has_my_review = false;
-    private $_has_review_signatures = false;
-    /** @var list<ReviewField> */
-    private $_review_scores;
-
-    const CTX_REQUIRED = 0;
-    const CTX_OPTIONAL = 1;
-    const CTX_ANY = 2;
-
-    function __construct(PaperSearch $srch) {
-        $this->srch = $srch;
-        if (!$srch->user->allow_administer_all()) {
-            $this->add_reviewer_columns();
-        }
-        $this->tables["Paper"] = [];
+    /** @return ?int */
+    function cost() {
+        $ssc = $this->root ?? $this;
+        return $ssc->cost;
     }
 
-    /** @return 0|1|2 */
-    function context() {
-        return $this->context;
+    /** @param int $cost
+     * @return ?int */
+    function charge($cost = 1) {
+        $ssc = $this->root ?? $this;
+        if ($ssc->cost !== null) {
+            $ssc->cost += min(PHP_INT_MAX - $ssc->cost, $cost);
+        }
+        return $ssc->cost;
     }
 
-    /** @return bool */
-    function required() {
-        return $this->context === self::CTX_REQUIRED;
-    }
-
-    /** @return bool */
-    function included() {
-        return $this->context <= self::CTX_OPTIONAL;
-    }
-
-    /** @param 0|1|2 $context
-     * @return 0|1|2 */
-    function set_context($context) {
-        $old_context = $this->context;
-        $this->context = max($this->context, $context);
-        return $old_context;
-    }
-
-    /** @param string $table
-     * @param list<string> $joiner
-     * @param bool $required
-     * @return ?string */
-    function try_add_table($table, $joiner, $required = false) {
-        // All added tables must match at most one Paper row each,
-        // except MyReviews.
-        if (str_ends_with($table, "_")) {
-            $table .= count($this->tables);
-        }
-        if (!isset($this->tables[$table])) {
-            if (!$required && count($this->tables) > 32) {
-                return null;
-            }
-            $this->tables[$table] = $joiner;
-        } else if ($joiner[0] === "join") {
-            $this->tables[$table][0] = "join";
-        }
-        return $table;
-    }
-
-    /** @param string $table
-     * @param list<string> $joiner
-     * @return string */
-    function add_table($table, $joiner = null) {
-        return $this->try_add_table($table, $joiner, true);
-    }
-
-    function add_column($name, $expr) {
-        assert(!isset($this->columns[$name]) || $this->columns[$name] === $expr);
-        $this->columns[$name] = $expr;
-    }
-
-    /** @return ?string */
-    function conflict_table(Contact $user) {
-        if ($user->contactXid > 0) {
-            return $this->add_table("PaperConflict{$user->contactXid}", ["left join", "PaperConflict", "{}.contactId={$user->contactXid}"]);
-        }
-        return null;
-    }
-    function add_options_columns() {
-        $this->columns["optionIds"] = "coalesce((select group_concat(PaperOption.optionId, '#', value) from PaperOption force index (primary) where paperId=Paper.paperId), '')";
-    }
-    function add_topics_columns() {
-        if ($this->srch->conf->has_topics()) {
-            $this->columns["topicIds"] = "coalesce((select group_concat(topicId) from PaperTopic force index (primary) where PaperTopic.paperId=Paper.paperId), '')";
-        }
-    }
-    function add_reviewer_columns() {
-        $this->_has_my_review = true;
-    }
-    function add_review_signature_columns() {
-        $this->_has_review_signatures = true;
-    }
-    function finish_reviewer_columns() {
-        $user = $this->srch->user;
-        if ($this->_has_my_review) {
-            $ct = $this->conflict_table($user);
-            $this->add_column("conflictType", $ct ? "{$ct}.conflictType" : "null");
-        }
-        if ($this->_has_review_signatures) {
-            $this->add_column("reviewSignatures", "coalesce((select " . ReviewInfo::review_signature_sql($user->conf, $this->_review_scores) . " from PaperReview r force index (primary) where r.paperId=Paper.paperId), '')");
-        } else if ($this->_has_my_review) {
-            $act_reviewer_sql = $user->act_reviewer_sql("PaperReview");
-            if ($act_reviewer_sql === "false") {
-                $this->add_column("myReviewPermissions", "''");
-            } else if (isset($this->tables["MyReviews"])) {
-                $this->add_column("myReviewPermissions", "coalesce(" . PaperInfo::my_review_permissions_sql("MyReviews.") . ", '')");
-            } else {
-                $this->add_column("myReviewPermissions", "coalesce((select " . PaperInfo::my_review_permissions_sql() . " from PaperReview force index (primary) where PaperReview.paperId=Paper.paperId and $act_reviewer_sql group by paperId), '')");
-            }
-        }
-    }
-    /** @param ReviewField $f */
-    function add_score_column($f) {
-        if (is_string($f)) {
-            error_log("add_score_column error: " . debug_string_backtrace());
-            $f = $this->srch->conf->review_field($f);
-        }
-        $this->add_review_signature_columns();
-        if ($f && $f->main_storage && !in_array($f, $this->_review_scores ?? [], true)) {
-            $this->_review_scores[] = $f;
-        }
-    }
-    function add_review_word_count_columns() {
-        $this->add_review_signature_columns();
-        if (!isset($this->columns["reviewWordCountSignature"])) {
-            $this->add_column("reviewWordCountSignature", "coalesce((select group_concat(coalesce(reviewWordCount,'.') order by reviewId) from PaperReview force index (primary) where PaperReview.paperId=Paper.paperId), '')");
-        }
-    }
-    function add_comment_signature_columns() {
-        if (!isset($this->columns["commentSkeletonInfo"])) {
-            $this->add_column("commentSkeletonInfo", "coalesce((select group_concat(commentId, ';', contactId, ';', commentType, ';', commentRound, ';', timeModified, ';', coalesce(commentTags,'') separator '|') from PaperComment where paperId=Paper.paperId), '')");
-        }
-    }
-    function add_allConflictType_column() {
-        if (!isset($this->columns["allConflictType"])) {
-            $this->add_column("allConflictType", "coalesce((select group_concat(contactId, ' ', conflictType) from PaperConflict force index (paperId) where PaperConflict.paperId=Paper.paperId), '')");
-        }
+    function charge_abort() {
+        $ssc = $this->root ?? $this;
+        $ssc->cost = PHP_INT_MAX;
     }
 }
 
 class PaperSearch extends MessageSet {
+    /** Maximum nesting of default-keyword groups like `ti:(...)` */
+    const MAX_KEYWORD_DEPTH = 40;
+    /** Maximum cost allowed for a search string */
+    const MAX_COST = 20000;
+
     /** @var Conf
      * @readonly */
     public $conf;
@@ -239,7 +177,8 @@ class PaperSearch extends MessageSet {
      * @readonly */
     private $_qt;
     /** @var ?Contact
-     * @readonly */
+     * @readonly
+     * Null unless the requested reviewer differs from `$user`. */
     private $_reviewer_user;
 
     /** @var ?SearchTerm */
@@ -251,6 +190,8 @@ class PaperSearch extends MessageSet {
     private $_limit_override;
     /** @var bool */
     private $_has_qe = false;
+    /** @var bool */
+    private $_need_pretest = false;
 
     /** @var int
      * @readonly */
@@ -259,6 +200,8 @@ class PaperSearch extends MessageSet {
     private $_allow_deleted = false;
     /** @var 0|1|2 */
     private $_warn_missing = 0;
+    /** @var bool */
+    private $_use_viewer_permissions = false;
     /** @var ?string */
     private $_urlbase;
     /** @var ?array<string,string> */
@@ -286,24 +229,29 @@ class PaperSearch extends MessageSet {
     private $_highlight_map;
     /** @var ?list<SearchTerm> */
     private $_group_slice_terms;
+    /** @var ?WeakMap<SearchTerm,Highlight_SearchVisitor> */
+    private $_highlighters;
 
-    static public $search_type_names = [
-        "a" => "Your submissions",
+    static private $search_type_descriptions = [
+        "a" => "Your {submissions}",
         "accepted" => "Accepted",
         "active" => "Active",
-        "admin" => "Submissions you administer",
+        "admin" => "{Submissions} you administer",
         "all" => "All",
-        "alladmin" => "Submissions you’re allowed to administer",
+        "alladmin" => "{Submissions} you’re allowed to administer",
+        "ar" => "Your {submissions} and reviews",
         "lead" => "Your discussion leads",
+        "none" => "None",
         "r" => "Your reviews",
-        "reviewable" => "Reviewable",
         "req" => "Your review requests",
+        "reviewable" => "Reviewable",
         "rout" => "Your incomplete reviews",
         "s" => "Submitted",
+        "sa" => "All submitted",
         "undecided" => "Undecided",
-        "viewable" => "Submissions you can view"
+        "unsub" => "Draft {submissions}",
+        "viewable" => "{Submissions} you can view"
     ];
-
 
     /** @param Qrequest $qreq
      * @return array<string,mixed> */
@@ -324,6 +272,7 @@ class PaperSearch extends MessageSet {
         if ($this->conf->is_updating_automatic_tags()) {
             $this->expand_automatic = 1;
         }
+        $this->set_message_formatter($this->conf);
 
         // query fields
         // NB: If a complex query field, e.g., "re", "tag", or "option", is
@@ -332,7 +281,14 @@ class PaperSearch extends MessageSet {
         $this->_qt = self::_canonical_qt($options["qt"] ?? null);
 
         // the query itself
-        $this->q = trim($options["q"] ?? "");
+        $q = trim($options["q"] ?? "");
+        if (!is_valid_utf8($q)) {
+            $q = UnicodeHelper::utf8_replace_invalid($q);
+            is_valid_utf8($q); // mark valid, so later /u matches skip checks
+        }
+        $this->q = $q;
+        $this->_string_context = SearchStringContext::make($this->q);
+        $this->_string_context->cost = 0;
         $this->_req_sort = $options["sort"] ?? null;
         $this->_req_scoresort = $options["scoresort"] ?? null;
 
@@ -342,49 +298,36 @@ class PaperSearch extends MessageSet {
             if (is_string($reviewer)) {
                 if (strcasecmp($reviewer, $user->email) === 0) {
                     $ruser = $user;
-                } else if ($user->can_view_pc()) {
-                    $ruser = $this->conf->pc_member_by_email($reviewer);
+                } else if (($roles = $user->viewable_roles_mask()) !== 0
+                           && ($u = $this->conf->pc_member_by_email($reviewer))
+                           && ($u->roles & $roles) !== 0) {
+                    $ruser = $u;
                 }
             } else if (is_object($reviewer) && ($reviewer instanceof Contact)) {
                 $ruser = $reviewer;
             }
-            if ($ruser && $ruser !== $this->user) {
+            if ($ruser && $ruser->contactXid !== $this->user->contactXid) {
                 assert($ruser->contactId > 0);
                 $this->_reviewer_user = $ruser;
             }
         }
 
         // paper selection
-        $toverride = friendly_boolean($options["toverride"] ?? null);
-        if (isset($options["t"]) && $options["t"] !== "") {
+        $tsoft = friendly_boolean($options["tsoft"] ?? null);
+        if (isset($options["t"])
+            && $options["t"] !== ""
+            && $options["t"] !== "default") {
             $lnames = Limit_SearchTerm::canonical_names($this->conf, $options["t"]);
             $limit = $lnames[0] ?? "none";
-            $toverride = $toverride ?? true;
+            $tsoft = $tsoft ?? false;
         } else {
-            // Empty limit should be the plausible limit for a default search,
-            // as in entering text into a quicksearch box.
-            if ($user->privChair
-                && ($user->is_root_user()
-                    || $this->conf->unnamed_submission_round()->time_update(true))) {
-                $limit = "all";
-            } else if ($user->isPC) {
-                if ($user->can_view_some_incomplete()
-                    && $user->conf->can_pc_view_some_incomplete()) {
-                    $limit = "active";
-                } else {
-                    $limit = "s";
-                }
-            } else if (!$user->is_reviewer()) {
-                $limit = "a";
-            } else if (!$user->is_author()) {
-                $limit = "r";
-            } else {
-                $limit = "ar";
-            }
+            $limit = "default";
+            $tsoft = $tsoft ?? true;
         }
         $lword = SearchWord::make_simple($limit);
         $this->_limit_qe = Limit_SearchTerm::parse($limit, $lword, $this);
-        $this->_limit_override = $toverride ? 0 : -1;
+        $this->_limit_qe->set_base();
+        $this->_limit_override = $tsoft ? 0 : -1;
     }
 
     private function clear_compilation() {
@@ -435,6 +378,13 @@ class PaperSearch extends MessageSet {
         return $this;
     }
 
+    /** @param bool $x
+     * @return $this */
+    function set_use_viewer_permissions($x) {
+        $this->_use_viewer_permissions = $x;
+        return $this;
+    }
+
     /** @return Limit_SearchTerm */
     function limit_term() {
         return $this->_limit_qe;
@@ -462,7 +412,11 @@ class PaperSearch extends MessageSet {
     }
     /** @return bool */
     function query_is_re_me() {
-        return $this->q === "re:me" && $this->user === $this->reviewer_user();
+        return $this->q === "re:me" && $this->_reviewer_user === null;
+    }
+    /** @return bool */
+    function use_viewer_permissions() {
+        return $this->_use_viewer_permissions;
     }
 
 
@@ -495,12 +449,13 @@ class PaperSearch extends MessageSet {
      * @param ?SearchStringContext $context
      * @return list<MessageItem> */
     function expand_message_context($message, $pos1, $pos2, $context) {
+        $context = $context ?? $this->_string_context;
         if (is_string($message)) {
             $mi = MessageItem::warning($message);
         } else {
             $mi = $message;
         }
-        return SearchStringContext::expand($mi, $pos1, $pos2, $context, $this->q);
+        return $context->add_context($mi, $pos1, $pos2);
     }
 
     /** @param SearchWord|SearchTerm $sw
@@ -518,61 +473,57 @@ class PaperSearch extends MessageSet {
     // including "and", "or", and "not" expressions (which point at other
     // expressions).
 
-    /** @return ContactSearch */
-    private function _find_contact_search($type, $word) {
+    /** @param int $ustype
+     * @return ContactSearch */
+    private function _find_contact_search($ustype, $word) {
         foreach ($this->_contact_searches ?? [] as $cs) {
-            if ($cs->type === $type && $cs->text === $word)
+            if ($cs->type === $ustype && $cs->text === $word)
                 return $cs;
         }
-        $this->_contact_searches[] = $cs = new ContactSearch($type, $word, $this->user);
+        $this->_contact_searches[] = $cs = new ContactSearch($ustype, $word, $this->user);
+        $this->_string_context->charge(5);
         return $cs;
     }
-    /** @return ContactSearch */
-    private function _contact_search($type, $word, $quoted, $pc_only) {
-        $xword = $word;
-        if ($quoted === null) {
-            $word = SearchWord::unquote($word);
-            $quoted = strlen($word) !== strlen($xword);
+    /** @param int $ustype
+     * @param SearchWord $sword
+     * @return ContactSearch */
+    function user_search($ustype, $sword) {
+        if ($sword->quoted) {
+            $ustype |= ContactSearch::F_QUOTED;
+        } else if ($this->user->can_view_user_tags()) {
+            $ustype |= ContactSearch::F_TAG;
         }
-        $type |= ($pc_only ? ContactSearch::F_PC : 0)
-            | ($quoted ? ContactSearch::F_QUOTED : 0)
-            | (!$quoted && $this->user->isPC ? ContactSearch::F_TAG : 0);
-        $cs = $this->_find_contact_search($type, $word);
-        if ($cs->warn_html) {
-            $this->warning("<5>{$cs->warn_html}");
+        $cs = $this->_find_contact_search($ustype, $sword->word);
+        foreach ($cs->message_list() as $mi) {
+            $this->lwarning($sword, $mi->message);
         }
         return $cs;
     }
     /** @param string $word
      * @param ?bool $quoted
      * @param bool $pc_only
-     * @return list<int> */
+     * @return list<int>
+     * @deprecated */
     function matching_uids($word, $quoted, $pc_only) {
-        $scm = $this->_contact_search(ContactSearch::F_USER, $word, $quoted, $pc_only);
-        return $scm->user_ids();
-    }
-    /** @param string $word
-     * @param bool $quoted
-     * @param bool $pc_only
-     * @return list<Contact> */
-    function matching_contacts($word, $quoted, $pc_only) {
-        $scm = $this->_contact_search(ContactSearch::F_USER, $word, $quoted, $pc_only);
-        return $scm->users();
-    }
-    /** @param string $word
-     * @param bool $quoted
-     * @param bool $pc_only
-     * @return ?list<int> */
-    function matching_special_uids($word, $quoted, $pc_only) {
-        $scm = $this->_contact_search(0, $word, $quoted, $pc_only);
-        return $scm->has_error() ? null : $scm->user_ids();
+        $sw = new SearchWord;
+        $sw->qword = $sw->word = $word;
+        $sw->quoted = $quoted;
+        return $this->user_search(ContactSearch::F_USER | ($pc_only ? ContactSearch::F_PC : 0), $sw)
+            ->user_ids();
     }
 
+    /** @var ?AbbreviationMatcher<string> */
+    static private $status_matcher;
+
     static function status_field_matcher(Conf $conf, $word, $quoted = null) {
+        if (!self::$status_matcher) {
+            self::$status_matcher = new AbbreviationMatcher;
+            foreach (["withdrawn" => "w", "submitted" => "s", "ready" => "s", "complete" => "s", "in progress" => "u", "unsubmitted" => "u", "not ready" => "u", "incomplete" => "u", "draft" => "u", "active" => "a", "no submission" => "x"] as $name => $k) {
+                self::$status_matcher->add_phrase($name, $k);
+            }
+        }
         if (strlen($word) >= 3
-            && ($k = Text::simple_search($word, ["w0" => "withdrawn", "s0" => "submitted", "s1" => "ready", "s2" => "complete", "u0" => "in progress", "u1" => "unsubmitted", "u2" => "not ready", "u3" => "incomplete", "u4" => "draft", "a0" => "active", "x0" => "no submission"]))) {
-            $k = array_map(function ($x) { return $x[0]; }, array_keys($k));
-            $k = array_unique($k);
+            && ($k = self::$status_matcher->find_all($word))) {
             if (count($k) === 1) {
                 if ($k[0] === "w") {
                     return ["timeWithdrawn", ">0"];
@@ -613,28 +564,12 @@ class PaperSearch extends MessageSet {
         return new False_SearchTerm;
     }
 
-    /** @return SearchTerm */
-    static function parse_searchcontrol($word, SearchWord $sword, PaperSearch $srch) {
-        if (strcasecmp($word, "expand_automatic") === 0) {
-            if ($srch->expand_automatic === 0) {
-                /** @phan-suppress-next-line PhanAccessReadOnlyProperty */
-                $srch->expand_automatic = 1;
-            }
-            return new True_SearchTerm;
-        }
-        $srch->lwarning($sword, "<0>Unknown search control option ‘{$word}’");
-        return new True_SearchTerm;
-    }
-
     /** @param string $body
      * @param SearchWord $sword
      * @return ?SearchTerm */
     function parse_named_search_body($body, $sword) {
-        if ($this->_string_context && $this->_string_context->depth >= 10) {
-            $this->lwarning($sword, "<0>Circular reference in named search definitions");
-            return null;
-        }
-        $context = new SearchStringContext($body, $sword->kwpos1, $sword->pos2, $this->_string_context);
+        $context = SearchStringContext::make($body, $this->_string_context->child($sword->kwpos1, $sword->pos2));
+        $context->charge();
         $this->_string_context = $context;
         $qe = $this->_search_expression($body);
         $this->_string_context = $context->parent;
@@ -711,9 +646,8 @@ class PaperSearch extends MessageSet {
         if ($kw !== "") {
             if (($kwdef = $this->_find_search_keyword($kw, $sword, $scope, false))) {
                 return $this->_kwdef_parse($kwdef, $sword, true);
-            } else {
-                return new False_SearchTerm;
             }
+            return new False_SearchTerm;
         }
 
         // Paper ID search term (`1-2`, `#1-#2`, `1-`, etc.)
@@ -751,9 +685,8 @@ class PaperSearch extends MessageSet {
             $sword->kwpos1 = $scope->defkw->kwpos1;
             if (($kwdef = $this->_find_search_keyword($scope->defkw->kword, $sword, $scope, true))) {
                 return $this->_kwdef_parse($kwdef, $sword, true);
-            } else {
-                return new False_SearchTerm;
             }
+            return new False_SearchTerm;
         }
 
         // Special words: unquoted `*`, `ANY`, `ALL`, `NONE`; empty string
@@ -792,46 +725,120 @@ class PaperSearch extends MessageSet {
     /** @param ?SearchExpr $sa
      * @param string $str
      * @param SearchScope $scope
-     * @param int $depth
-     * @return ?SearchTerm */
-    private function _parse_atom($sa, $str, $scope, $depth) {
+     * @return ?SearchTerm
+     *
+     * Compiles `$sa` into SearchTerms. Written iteratively rather than
+     * recursively so that we don’t construct temporary SearchTerms that are
+     * later consumed (e.g., in a string of ANDs or spaces). Destructively
+     * consumes its `$sa` argument. */
+    private function _compile_expression($sa, $str, $scope) {
         if (!$sa) {
             return null;
-        } else if ($sa->op) {
-            $child = [];
-            foreach ($sa->child as $sac) {
-                $child[] = $this->_parse_atom($sac, $str, $scope, $depth);
+        }
+        if ($scope->depth >= self::MAX_KEYWORD_DEPTH) {
+            $this->_string_context->charge_abort();
+            return null;
+        }
+        $scope->stack[] = $sa;
+        while (!empty($scope->stack)) {
+            if ($this->_string_context->cost() > self::MAX_COST) {
+                return null;
             }
-            $st = SearchTerm::combine_in($sa->op, $this->_string_context, ...$child);
-        } else if ($sa->kword === null && $sa->text === "") {
-            $st = new True_SearchTerm;
-        } else if ($sa->kword !== null
-                   && str_starts_with($sa->text, "(")
-                   && ($kwdef = $this->conf->search_keyword($sa->kword, $this->user))
-                   && !($kwdef->allow_parens ?? false)) {
-            // Search like `ti:(foo OR bar)` adds a default keyword; must reparse.
-            $st = $this->_search_expression($str, new SearchScope($sa->pos1, $sa->pos2, $sa), $depth + 1);
-        } else {
-            $sword = SearchWord::make_kwarg($sa->text, $sa->kwpos1, $sa->pos1, $sa->pos2, $this->_string_context);
-            $st = $this->_search_word($sa->kword ?? "", $sword, $scope);
+            $sa = array_pop($scope->stack);
+            if ($sa === null) {
+                $scope->out[] = null;
+                continue;
+            } else if ($sa instanceof SearchCompilerOperator) {
+                assert($scope->opstack === $sa);
+                $scope->opstack = $sa->parent;
+                // all children of this operator compiled: they occupy
+                // $scope->out[$sa->pos:]. Check whether the enclosing
+                // operator can adopt them, or finish this operator.
+                if ($sa->st
+                    && $sa->real_parent
+                    && $sa->real_parent->st->op_try_adopt($sa->st, $scope->out, $sa->real_parent->pos, $sa->pos)) {
+                    continue;
+                }
+                if (!$sa->st && count($scope->out) - $sa->pos !== 1) {
+                    // parentheses whose children were adopted by the
+                    // enclosing operator: nothing to do
+                    continue;
+                }
+                // NB do not array_splice, which introduces O(|out|) work
+                if (count($scope->out) - $sa->pos === 1
+                    && (!$sa->st || $sa->st->type !== "not")) {
+                    $st = $scope->out[$sa->pos];
+                } else {
+                    for ($i = $sa->pos; $i < count($scope->out); ++$i) {
+                        $sa->st->op_append($scope->out[$i], $this->_string_context);
+                    }
+                    $st = $sa->st->op_finish();
+                }
+                while ($sa->pos < count($scope->out)) {
+                    array_pop($scope->out);
+                }
+            } else if ($sa->op) {
+                // push the operator, then its children in reverse order
+                $scope->opstack = new SearchCompilerOperator($sa, count($scope->out), $scope->opstack);
+                $scope->stack[] = $scope->opstack;
+                foreach (array_reverse($sa->child) as $ch) {
+                    $scope->stack[] = $ch;
+                }
+                $sa->child = null;  // enable GC of the SearchExpr children
+                continue;
+            } else if ($sa->kword === null && $sa->text === "") {
+                $st = new True_SearchTerm;
+            } else if (($ch = $sa->child[0] ?? null)
+                       && ($kwdef = $this->conf->search_keyword($sa->kword, $this->user))
+                       && !($kwdef->allow_parens ?? false)) {
+                // Search like `ti:(foo OR bar)` adds a default keyword
+                $this->_warn_keyword_group_tail($sa, $str);
+                $st = $this->_compile_expression($ch, $str, new SearchScope($sa, $scope->depth + 1));
+            } else {
+                if ($sa->child !== null) {
+                    $this->_warn_keyword_group_tail($sa, $str);
+                }
+                $sword = SearchWord::make_kwarg($sa->text, $sa->kwpos1, $sa->pos1, $sa->pos2, $this->_string_context);
+                $this->_string_context->charge();
+                $st = $this->_search_word($sa->kword ?? "", $sword, $scope);
+            }
+            if ($st) {
+                $st->apply_strspan($sa->kwpos1, $sa->pos2, $this->_string_context);
+            }
+            $scope->out[] = $st;
         }
-        if ($st) {
-            $st->apply_strspan($sa->kwpos1, $sa->pos2, $this->_string_context);
+
+        assert(count($scope->out) === 1 && empty($scope->opstack));
+        return $scope->out[0];
+    }
+
+    /** @param SearchExpr $sa
+     * @param string $str */
+    private function _warn_keyword_group_tail($sa, $str) {
+        // `kw:(...)` ends at its close paren; warn if text follows directly,
+        // as in `f:(a)+2`
+        $pos2 = $sa->pos2;
+        $len = strlen($str);
+        if ($pos2 < $len
+            && SearchParser::space_len($str, $pos2, $len) === 0
+            && !in_array($str[$pos2], [")", "]", "}"], true)) {
+            $pos3 = SearchParser::span_balanced_parens($str, $pos2, null, true);
+            $tail = substr($str, $pos2, $pos3 - $pos2);
+            $sw = SearchWord::make_kwarg($tail, $pos2, $pos2, $pos3, $this->_string_context);
+            $this->lwarning($sw, "<0>Expected space after parentheses");
         }
-        return $st;
     }
 
     /** @param string $str
-     * @param ?SearchScope $scope
-     * @param int $depth
      * @return ?SearchTerm */
-    private function _search_expression($str, $scope = null, $depth = 0) {
-        if ($depth >= 512) {
+    private function _search_expression($str) {
+        $splitter = new SearchParser($str, 0, strlen($str));
+        $sa = $splitter->parse_expression();
+        if ($splitter->overflow) {
+            $this->_string_context->charge_abort();
             return null;
         }
-        $scope = $scope ?? new SearchScope(0, strlen($str), null);
-        $splitter = new SearchParser($str, $scope->pos1, $scope->pos2);
-        return $this->_parse_atom($splitter->parse_expression(), $str, $scope, $depth);
+        return $this->_compile_expression($sa, $str, new SearchScope(null, 0));
     }
 
 
@@ -849,7 +856,7 @@ class PaperSearch extends MessageSet {
      * @param int $depth
      * @return string */
     static private function _canonicalize_atom($sa, $type, $qt, $conf, $depth) {
-        if (!$sa) {
+        if (!$sa || $depth >= self::MAX_KEYWORD_DEPTH) {
             return "";
         }
         if ($sa->op) {
@@ -890,12 +897,11 @@ class PaperSearch extends MessageSet {
         if ($sa->kword === null && $sa->text === "") {
             return "";
         }
-        if ($sa->kword !== null
-            && str_starts_with($sa->text, "(")
+        if (($ch = $sa->child[0] ?? null)
             && ($kwdef = $conf->search_keyword($sa->kword))
             && !($kwdef->allow_parens ?? false)) {
-            // Search like `ti:(foo OR bar)` adds a default keyword; must recanonicalize.
-            $s = self::_canonical_expression($sa->text, $type, "n", $conf, $depth + 1);
+            // Search like `ti:(foo OR bar)` adds a default keyword; recanonicalize
+            $s = self::_canonicalize_atom($ch, $type, "n", $conf, $depth + 1);
             if (!str_starts_with($s, "(")) {
                 $s = "({$s})";
             }
@@ -912,16 +918,13 @@ class PaperSearch extends MessageSet {
         return "{$qt}:{$s}";
     }
 
-    static private function _canonical_expression($str, $type, $qt, Conf $conf, $depth = 0) {
-        if ($depth >= 512) {
-            return "";
-        }
+    static private function _canonical_expression($str, $type, $qt, Conf $conf) {
         $splitter = new SearchParser($str);
         $sa = $splitter->parse_expression(null, $type === "all" ? "SPACE" : "SPACEOR");
         if ($type === "none" && $sa) {
             $sa = SearchExpr::combine("not", $sa);
         }
-        return self::_canonicalize_atom($sa, $type, $qt, $conf, $depth);
+        return self::_canonicalize_atom($sa, $type, $qt, $conf, 0);
     }
 
     /** @param ?string $qa
@@ -949,9 +952,8 @@ class PaperSearch extends MessageSet {
         }
         if (count($x) === 1) {
             return preg_replace('/\A\((.*)\)\z/', '$1', $x[0]);
-        } else {
-            return join(" AND ", $x);
         }
+        return join(" AND ", $x);
     }
 
 
@@ -966,19 +968,28 @@ class PaperSearch extends MessageSet {
     // The query may be liberal (returning more papers than actually match);
     // QUERY EVALUATION makes it precise.
 
-    /** @param SearchTerm $qe */
-    private function _add_deleted_papers($qe) {
-        if ($qe->type === "or" || $qe->type === "then") {
-            assert($qe instanceof Op_SearchTerm);
-            foreach ($qe->child as $subt) {
-                $this->_add_deleted_papers($subt);
-            }
-        } else if ($qe->type === "pn") {
+    /** Add papers listed by number, whether or not they exist: at most
+     * 1000 papers per term, from at most `$nterms` terms.
+     * @param SearchTerm $qe
+     * @param int &$nterms */
+    private function _add_deleted_papers($qe, &$nterms) {
+        if (($qe->type !== "or" && $qe->type !== "then" && $qe->type !== "pn")
+            || --$nterms < 0) {
+            return;
+        }
+        if ($qe->type === "pn") {
             assert($qe instanceof PaperID_SearchTerm);
-            foreach ($qe->paper_ids() ?? [] as $p) {
-                if (array_search($p, $this->_matches) === false)
-                    $this->_matches[] = (int) $p;
+            foreach ($qe->id_set()->ids(1000) ?? [] as $p) {
+                if (!isset($this->_then_map[$p])) {
+                    $this->_matches[] = $p;
+                    $this->_then_map[$p] = 0;
+                }
             }
+            return;
+        }
+        assert($qe instanceof Op_SearchTerm);
+        foreach ($qe->child as $subt) {
+            $this->_add_deleted_papers($subt, $nterms);
         }
     }
 
@@ -992,9 +1003,9 @@ class PaperSearch extends MessageSet {
             }
         } else if ($qe->type === "pn") {
             assert($qe instanceof PaperID_SearchTerm);
-            foreach ($qe->ranges() as $r) {
+            foreach ($qe->id_set()->ranges() as $r) {
                 for ($p = $r->first; $p < $r->last && $r->explicit; ++$p) {
-                    if (array_search($p, $this->_matches) === false) {
+                    if (!isset($this->_then_map[$p])) {
                         $ps[] = $p;
                     }
                 }
@@ -1018,7 +1029,7 @@ class PaperSearch extends MessageSet {
             $args = [$pid];
             if ($this->_warn_missing > 1) {
                 $sm = "<5><a href=\"{url}\">{Submission} #{}</a>";
-                $args[] = new FmtArg("url", $this->conf->hoturl_raw("paper", ["p" => $pid]));
+                $args[] = new FmtArg("url", $this->conf->hoturl("paper", ["p" => $pid]));
             } else {
                 $sm = "<0>{Submission} #{}";
             }
@@ -1046,17 +1057,24 @@ class PaperSearch extends MessageSet {
     function main_term() {
         if ($this->_qe === null) {
             $this->_has_qe = true;
-            if ($this->query_is_re_me()) {
-                $this->_qe = new Limit_SearchTerm($this, "r", true);
-            } else if (($qe = $this->_search_expression($this->q))) {
-                $this->_qe = $qe;
+            if ($this->query_is_re_me()
+                && !$this->user->is_manager() /* managers can see ghost reviews */) {
+                $this->_qe = new Limit_SearchTerm($this, "r");
+                $this->_qe->set_implicit();
             } else {
-                $this->_qe = new True_SearchTerm;
+                $qe = $this->_search_expression($this->q);
+                if ($this->_string_context->cost() > self::MAX_COST) {
+                    $this->error_at("complexity", "<0>Search too complex to evaluate, giving up");
+                    $this->_qe = new False_SearchTerm;
+                } else {
+                    $this->_qe = $qe ?? new True_SearchTerm;
+                }
             }
 
             // check for limit
             if ($this->_limit_override === 0
-                && ($xlimit = $this->_qe->get_float("xlimit"))) {
+                && ($xlimit = $this->_qe->get_float("xlimit"))
+                && $xlimit->prefer_to($this->_limit_qe)) {
                 $this->_limit_override = 1;
                 $this->_limit_qe->set_limit($xlimit->named_limit);
             }
@@ -1080,57 +1098,68 @@ class PaperSearch extends MessageSet {
         return SearchTerm::combine("and", $this->_limit_qe, $this->_qe);
     }
 
-    private function _prepare_result(SearchTerm $qe) {
-        $sqi = new SearchQueryInfo($this);
-        $sqi->add_column("paperId", "Paper.paperId");
-        // always include columns needed by rights machinery
-        $sqi->add_column("timeSubmitted", "Paper.timeSubmitted");
-        $sqi->add_column("timeWithdrawn", "Paper.timeWithdrawn");
-        $sqi->add_column("outcome", "Paper.outcome");
-        $sqi->add_column("leadContactId", "Paper.leadContactId");
-        $sqi->add_column("managerContactId", "Paper.managerContactId");
-        if ($this->conf->submission_blindness() === Conf::BLIND_OPTIONAL) {
-            $sqi->add_column("blind", "Paper.blind");
-        }
-
-        $filter = SearchTerm::andjoin_sqlexpr([
-            $this->_limit_qe->sqlexpr($sqi), $qe->sqlexpr($sqi)
+    private function _log_sensitive_search() {
+        $line = CsvGenerator::quote_join([
+            Conf::$now,
+            $this->conf->dbname,
+            $this->user->contactId,
+            $this->user->email,
+            $this->limit(),
+            $this->q
         ]);
+        $fn = $this->conf->opt("sensitiveSearchLog");
+        $fn = SiteLoader::resolve($fn === true ? "var/sensitivesearches.csv" : $fn);
+        @file_put_contents($fn, "{$line}\n", FILE_APPEND);
+    }
+
+    /** @return PaperInfoSet */
+    private function _prepare_rowset(SearchTerm $qe) {
+        $sqi = new SearchQueryInfo($this->user, SearchQueryInfo::CTX_REQUIRED);
+        $sqi->init_search();
+
+        // Timing-channel mitigation: an imprecise search returns a SQL
+        // superset whose size can depend on information the user cannot see,
+        // leaking that information through query time. Once a user has issued
+        // too many imprecise searches, fall back to filtering only in PHP.
+        // Chairs are exempt, even when acting as others; they can view the
+        // hidden data, so their searches leak nothing.
+        $sqlexpr = $qe->sqlexpr($sqi);
+        if ($sqlexpr !== "true" && !$this->user->base_user()->privChair) {
+            $precise_sqlexpr = $qe->precise_sqlexpr($sqi);
+        } else {
+            $precise_sqlexpr = $sqlexpr;
+        }
+        $allow_imprecise = $sqlexpr === $precise_sqlexpr
+            || $this->user->contact_counter()->sensitive_search_account();
+        if (!$allow_imprecise
+            && $this->conf->opt("sensitiveSearchLog")) {
+            $this->_log_sensitive_search();
+        }
+        if ($allow_imprecise
+            || $this->conf->opt("sensitiveSearchAccountOnly")) {
+            $filter = SearchTerm::andjoin_sqlexpr([
+                $this->_limit_qe->sqlexpr($sqi), $sqlexpr
+            ]);
+            $this->_need_pretest = $sqlexpr !== $precise_sqlexpr
+                && $qe->need_pretest();
+        } else {
+            $filter = SearchTerm::andjoin_sqlexpr([
+                $this->_limit_qe->sqlexpr($sqi), $precise_sqlexpr
+            ]);
+            $this->_need_pretest = false;
+        }
         //Conf::msg_debugt($filter);
         if ($filter === "false") {
-            return Dbl_Result::make_empty();
+            return new PaperInfoSet($this->conf);
         }
 
         // add permissions tables and columns
         // XXX some of this should be shared with paperQuery
-        if ($this->conf->rights_need_tags()
-            || $this->conf->has_tracks() /* XXX probably only need check_track_view_sensitivity */
-            || ($sqi->query_options["tags"] ?? false)
-            || ($this->user->privChair
-                && $this->conf->has_any_manager()
-                && $this->conf->tags()->has(TagInfo::TF_SITEWIDE))) {
-            $sqi->add_column("paperTags", "coalesce((select group_concat(' ', tag, '#', tagIndex separator '') from PaperTag force index (primary) where PaperTag.paperId=Paper.paperId), '')");
-        }
-        if ($sqi->query_options["reviewSignatures"] ?? false) {
-            $sqi->add_review_signature_columns();
-        }
-        foreach ($sqi->query_options["scores"] ?? [] as $f) {
-            $sqi->add_score_column($f);
-        }
-        if ($sqi->query_options["reviewWordCounts"] ?? false) {
-            $sqi->add_review_word_count_columns();
-        }
-        if ($sqi->query_options["authorInformation"] ?? false) {
-            $sqi->add_column("authorInformation", "Paper.authorInformation");
-        }
-        if ($sqi->query_options["pdfSize"] ?? false) {
-            $sqi->add_column("size", "Paper.size");
-        }
+        $ctx = $sqi->set_context(SearchQueryInfo::CTX_ANY);
         foreach ($this->conf->rights_terms() as $st) {
-            $ctx = $sqi->set_context(SearchQueryInfo::CTX_ANY);
             $st->sqlexpr($sqi);
-            $sqi->set_context($ctx);
         }
+        $sqi->restore_context($ctx);
 
         // create query
         $sqi->finish_reviewer_columns();
@@ -1160,7 +1189,17 @@ class PaperSearch extends MessageSet {
         //error_log(json_encode($this->_qe->debug_json()));
 
         // actually perform query
-        return $this->conf->qe_raw($q);
+        $result = $this->conf->qe_raw($q);
+        if ($result instanceof Dbl_Result && $result->is_error()) {
+            // qe_raw returns a bare mysqli_result on success
+            $this->error_at("database", "<0>Search failed because of a database error");
+        }
+
+        // only allowed to call PaperInfo::make_my() if the conflictType column exists
+        if (!$sqi->has_column("conflictType")) {
+            return PaperInfoSet::make_result($result, null, $this->conf);
+        }
+        return PaperInfoSet::make_result($result, $this->user);
     }
 
     private function _prepare() {
@@ -1177,8 +1216,7 @@ class PaperSearch extends MessageSet {
         $old_overrides = $this->user->add_overrides(Contact::OVERRIDE_CONFLICT);
 
         // collect papers
-        $result = $this->_prepare_result($qe);
-        $rowset = PaperInfoSet::make_result($result, $this->user);
+        $rowset = $this->_prepare_rowset($qe);
 
         // filter papers
         $thqe = $this->_then_term;
@@ -1189,6 +1227,7 @@ class PaperSearch extends MessageSet {
         foreach ($rowset as $row) {
             if ($this->user->can_view_paper($row)
                 && $this->_limit_qe->test($row, null)
+                && (!$this->_need_pretest || $qe->pretest($row, null) !== false)
                 && $qe->test($row, null)) {
                 $this->_matches[] = $row->paperId;
                 $this->_then_map[$row->paperId] = $thqe ? $thqe->_last_group() : 0;
@@ -1201,7 +1240,8 @@ class PaperSearch extends MessageSet {
 
         // add deleted papers explicitly listed by number (e.g. action log)
         if ($this->_allow_deleted) {
-            $this->_add_deleted_papers($qe);
+            $nterms = 200;
+            $this->_add_deleted_papers($qe, $nterms);
         } else if ($this->_warn_missing
                    && ($missing = $this->_check_missing_papers($qe))) {
             $this->_warn_missing_papers($missing);
@@ -1256,7 +1296,7 @@ class PaperSearch extends MessageSet {
     private static function strip_show_atom($a, $top) {
         if (!$a
             || ($a->kword
-                && in_array($a->kword, ["show", "hide", "edit", "sort", "showsort", "editsort"], true))) {
+                && in_array($a->kword, ["show", "hide", "view", "edit", "sort", "showsort", "editsort"], true))) {
             return [0, 0];
         }
         if ($a->op && $a->op->type === "(" && $top && ($ch = $a->child[0] ?? null)) {
@@ -1293,25 +1333,23 @@ class PaperSearch extends MessageSet {
 
     /** @return list<TagAnno> */
     function group_anno_list() {
-        if (($ng = $this->ngroups()) > 1) {
-            $gs = [];
-            for ($i = 0; $i !== $ng; ++$i) {
-                $ch = $this->_then_term->group_head_term($i);
-                $srchstr = $ch->source_subquery($this->q);
-                if ($ch->get_float("view") || str_starts_with($srchstr, "(")) {
-                    $srchstr = self::strip_show($srchstr);
-                }
-                $h = $ch->get_float("legend");
-                $ta = TagAnno::make_legend($h ?? $srchstr);
-                $ta->set_prop("search", $srchstr);
-                $gs[] = $ta;
-            }
-            return $gs;
-        } else if (($h = $this->_qe->get_float("legend"))) {
-            return [TagAnno::make_legend($h)];
-        } else {
-            return [];
+        if (($ng = $this->ngroups()) <= 1) {
+            $h = $this->_qe->get_float("legend");
+            return $h ? [TagAnno::make_legend($h)] : [];
         }
+        $gs = [];
+        for ($i = 0; $i !== $ng; ++$i) {
+            $ch = $this->_then_term->group_head_term($i);
+            $srchstr = $ch->source_subquery($this->q);
+            if ($ch->get_float("view") || str_starts_with($srchstr, "(")) {
+                $srchstr = self::strip_show($srchstr);
+            }
+            $h = $ch->get_float("legend");
+            $ta = TagAnno::make_legend($h ?? $srchstr);
+            $ta->set_prop("search", $srchstr);
+            $gs[] = $ta;
+        }
+        return $gs;
     }
 
     /** @param int $pid
@@ -1346,9 +1384,8 @@ class PaperSearch extends MessageSet {
     function group_slice_term($group) {
         if ($group === null) {
             return $this->main_term();
-        } else {
-            return ($this->group_slice_terms())[$group] ?? $this->_qe;
         }
+        return ($this->group_slice_terms())[$group] ?? $this->_qe;
     }
 
     /** @return array<int,int> */
@@ -1427,11 +1464,16 @@ class PaperSearch extends MessageSet {
         if ($this->q !== ""
             && $this->q[0] !== "#"
             && preg_match('/\A' . TAG_REGEX . '\z/', $this->q)
-            && $this->user->can_view_tags(null)
+            && $this->user->can_view_tag_somewhere($this->q)
             && in_array($this->limit(), ["s", "all", "r"], true)) {
-            if ($this->q[0] === "~"
-                || $this->conf->fetch_ivalue("select exists(select * from PaperTag where tag=?) from dual", $this->q)) {
-                return "#" . $this->q;
+            if ($this->q[0] === "~") {
+                return "#{$this->q}";
+            }
+            $pset = $this->conf->paper_set(["where" => "exists (select * from PaperTag where tag='" . sqlq($this->q) . "' and paperId=Paper.paperId)", "tags" => true, "limit" => "limit 30", "where_safe" => true], $this->user);
+            foreach ($pset as $prow) {
+                if ($this->user->can_view_paper($prow)
+                    && $this->user->can_view_tag($prow, $this->q))
+                    return "#{$this->q}";
             }
         }
         return false;
@@ -1454,15 +1496,16 @@ class PaperSearch extends MessageSet {
         if ($this->_qt !== "n") {
             $x .= "&qt={$this->_qt}";
         }
-        if ($this->_reviewer_user
-            && $this->_reviewer_user->contactXid !== $this->user->contactXid) {
+        if ($this->_reviewer_user) {
             $x .= "&reviewer=" . urlencode($this->_reviewer_user->email);
         }
         return $x;
     }
 
-    /** @return string */
-    function url_site_relative_raw($args = []) {
+    /** @param array<string,mixed> $args
+     * @param int $flags
+     * @return string */
+    function url_site_relative_raw($args = [], $flags = 0) {
         $basepage = $this->_urlbase ?? "search";
         $xargs = [];
         if (!array_key_exists("q", $args)
@@ -1473,12 +1516,11 @@ class PaperSearch extends MessageSet {
         if ($this->_qt !== "n") {
             $xargs["qt"] = $this->_qt;
         }
-        if ($this->_reviewer_user
-            && $this->_reviewer_user->contactId !== $this->user->contactXid) {
+        if ($this->_reviewer_user) {
             $xargs["reviewer"] = $this->_reviewer_user->email;
         }
         $xargs = array_merge($xargs, $this->_urlbase_args ?? [], $args);
-        return $this->conf->hoturl_raw($basepage, $xargs, Conf::HOTURL_SITEREL);
+        return $this->conf->hoturl($basepage, $xargs, Conf::HOTURL_SITEREL | $flags);
     }
 
     /** @return string */
@@ -1504,34 +1546,32 @@ class PaperSearch extends MessageSet {
         } else if (strlen($this->q) <= 24
                    || $this->main_term() instanceof Tag_SearchTerm) {
             return "{$this->q} in {$lx}";
-        } else {
-            return "{$lx} search";
         }
+        return "{$lx} search";
     }
 
     /** @param string $listid
      * @return ?array<string,string> */
     static function unparse_listid($listid) {
-        if (preg_match('/\Ap\/([^\/]+)\/([^\/]*)(?:|\/([^\/]*))\z/', $listid, $m)) {
-            $args = ["q" => urldecode($m[2]), "t" => $m[1]];
-            if (isset($m[3]) && $m[3] !== "") {
-                foreach (explode("&", $m[3]) as $arg) {
-                    if (str_starts_with($arg, "sort=")) {
-                        $args["sort"] = urldecode(substr($arg, 5));
-                    } else if (str_starts_with($arg, "qt=")) {
-                        $args["qt"] = urldecode(substr($arg, 3));
-                    } else if (str_starts_with($arg, "forceShow=")) {
-                        $args["forceShow"] = urldecode(substr($arg, 10));
-                    } else {
-                        // XXX `reviewer`
-                        error_log(caller_landmark() . ": listid includes {$arg}");
-                    }
-                }
-            }
-            return $args;
-        } else {
+        if (!preg_match('/\Ap\/([^\/]+)\/([^\/]*)(?:|\/([^\/]*))\z/', $listid, $m)) {
             return null;
         }
+        $args = ["q" => urldecode($m[2]), "t" => $m[1]];
+        if (isset($m[3]) && $m[3] !== "") {
+            foreach (explode("&", $m[3]) as $arg) {
+                if (str_starts_with($arg, "sort=")) {
+                    $args["sort"] = urldecode(substr($arg, 5));
+                } else if (str_starts_with($arg, "qt=")) {
+                    $args["qt"] = urldecode(substr($arg, 3));
+                } else if (str_starts_with($arg, "forceShow=")) {
+                    $args["forceShow"] = urldecode(substr($arg, 10));
+                } else {
+                    // XXX `reviewer`
+                    error_log(caller_landmark() . ": listid includes {$arg}");
+                }
+            }
+        }
+        return $args;
     }
 
     /** @param list<int> $ids
@@ -1546,8 +1586,7 @@ class PaperSearch extends MessageSet {
         if ($this->_qt !== "n") {
             $rest[] = "qt={$this->_qt}";
         }
-        if ($this->_reviewer_user
-            && $this->_reviewer_user->contactXid !== $this->user->contactXid) {
+        if ($this->_reviewer_user) {
             $rest[] = "reviewer=" . urlencode($this->_reviewer_user->email);
         }
         $sort = $args["sort"] ?? $this->_req_sort ?? "";
@@ -1564,7 +1603,7 @@ class PaperSearch extends MessageSet {
 
         $args["q"] = null;
         return (new SessionList($listid, $ids, $this->description($listname)))
-            ->set_urlbase($this->url_site_relative_raw($args))
+            ->set_urlbase($this->url_site_relative_raw($args, Conf::HOTURL_NO_DEFAULTS))
             ->set_highlight(!!$this->field_highlighters());
     }
 
@@ -1575,12 +1614,14 @@ class PaperSearch extends MessageSet {
 
     /** @return list<string> */
     function highlight_tags() {
-        $ht = $this->main_term()->get_float("tags") ?? [];
+        $hv = new Tags_SearchVisitor;
+        $this->main_term()->visit($hv);
+        $ht = $hv->list();
         $tagger = null;
         foreach ($this->sort_field_list() as $s) {
             if (preg_match('/\A(?:\#|tag:\s*|tagval:\s*)(\S+)\z/', $s, $m)) {
                 $tagger = $tagger ?? new Tagger($this->user);
-                if (($tag = $tagger->check($m[1]))) {
+                if (($tag = $tagger->check_syntax($m[1]))) {
                     $ht[] = $tag;
                 }
             }
@@ -1589,33 +1630,42 @@ class PaperSearch extends MessageSet {
     }
 
 
+    /** @return Highlight_SearchVisitor */
+    private function highlighters(SearchTerm $t) {
+        $this->_highlighters = $this->_highlighters ?? new WeakMap;
+        if (!isset($this->_highlighters[$t])) {
+            $sv = new Highlight_SearchVisitor;
+            $t->visit($sv);
+            $this->_highlighters[$t] = $sv;
+        }
+        return $this->_highlighters[$t];
+    }
+
     /** @return bool */
     function has_field_highlighter($field) {
-        return $this->main_term()->get_float("fhl:{$field}") !== null;
+        return $this->highlighters($this->main_term())->has($field);
     }
 
     /** @param ?int $group
      * @return array<string,TextPregexes> */
     function field_highlighters($group = null) {
-        $hl = [];
-        foreach ($this->group_slice_term($group)->float_map() as $k => $v) {
-            if (str_starts_with($k, "fhl:")) {
-                $hl[substr($k, 4)] = $v;
-            }
-        }
-        return $hl;
+        return $this->highlighters($this->group_slice_term($group))->map();
     }
 
     /** @param ?int $group
      * @return ?TextPregexes */
     function field_highlighter($field, $group = null) {
-        return $this->group_slice_term($group)->get_float("fhl:{$field}");
+        return $this->highlighters($this->group_slice_term($group))->get($field);
     }
 
 
     /** @return string */
     static function limit_description(Conf $conf, $t, ...$args) {
-        return $conf->_c("search_type", $t, ...$args);
+        $text = self::$search_type_descriptions[$t] ?? null;
+        if ($text === null) {
+            $text = "Limit “{$t}”";
+        }
+        return $conf->_c("search_type", $text, ...$args);
     }
 
     /** @param ?string $reqtype
@@ -1630,8 +1680,9 @@ class PaperSearch extends MessageSet {
         }
         if ($user->isPC) {
             $ts[] = "s";
-            if ($user->conf->has_any_accepted()
-                && $user->can_view_some_decision()) {
+            if ($reqtype === "accepted"
+                || ($user->conf->has_any_accepted()
+                    && $user->can_view_some_standard_decision())) {
                 $ts[] = "accepted";
             }
         }
@@ -1660,11 +1711,17 @@ class PaperSearch extends MessageSet {
         if ($user->is_author() || $reqtype === "a") {
             $ts[] = "a";
         }
+        if ($reqtype === "ar") {
+            $ts[] = "ar";
+        }
         if ($user->can_view_some_incomplete()) {
             $ts[] = "active";
         }
         if ($user->privChair) {
             $ts[] = "all";
+        }
+        if ($reqtype && !in_array($reqtype, $ts, true)) {
+            $ts[] = $reqtype;
         }
         return $ts;
     }
@@ -1682,17 +1739,30 @@ class PaperSearch extends MessageSet {
         return $limits[0] ?? "";
     }
 
+    /** Return the canonical name of search limit `$limit`, or `null` if
+     * `$limit` is not a valid limit. An empty/null/`"default"` input returns
+     * `"default"`.
+     * @param ?string $limit
+     * @return ?string */
+    static function canonical_limit($limit, Contact $user) {
+        if ($limit === null || $limit === "" || $limit === "default") {
+            return "default";
+        }
+        return (Limit_SearchTerm::canonical_names($user->conf, $limit))[0] ?? null;
+    }
+
     /** @return list<string> */
-    static function viewable_manager_limits(Contact $user) {
-        if ($user->privChair) {
-            if ($user->conf->has_any_manager()) {
-                $ts = ["alladmin", "admin", "s"];
-            } else {
-                $ts = ["s"];
-            }
-            array_push($ts, "accepted", "undecided", "all");
-        } else {
-            $ts = ["admin"];
+    static function viewable_manager_limits(Contact $user, $limit = null) {
+        if (!$user->privChair) {
+            return ["alladmin", "admin"];
+        }
+        $ts = [];
+        if ($user->conf->has_any_manager()) {
+            array_push($ts, "alladmin", "admin");
+        }
+        array_push($ts, "s", "accepted", "undecided", "all");
+        if ($limit === "sa") {
+            $ts[] = "sa";
         }
         return $ts;
     }
@@ -1711,13 +1781,12 @@ class PaperSearch extends MessageSet {
                 $extra["aria-label"] = "Search collection";
             }
             return Ht::select("t", $sel_opt, $selected, $extra);
-        } else {
-            $t = self::limit_description($conf, $selected);
-            if (isset($extra["id"])) {
-                $t = '<span id="' . htmlspecialchars($extra["id"]) . "\">{$t}</span>";
-            }
-            return $t . Ht::hidden("t", $selected);
         }
+        $t = Ftext::as(5, self::limit_description($conf, $selected), 0);
+        if (isset($extra["id"])) {
+            $t = '<span id="' . htmlspecialchars($extra["id"]) . "\">{$t}</span>";
+        }
+        return $t . Ht::hidden("t", $selected);
     }
 
     /** @param list<int> $ids

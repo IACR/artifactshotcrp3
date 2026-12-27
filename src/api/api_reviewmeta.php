@@ -54,19 +54,27 @@ class ReviewMeta_API {
     }
 
     static function reviewrating(Contact $user, Qrequest $qreq, PaperInfo $prow) {
+        $scope_bits = TokenScope::S_REV_READ
+            | ($qreq->is_getlike() ? TokenScope::S_REACT_READ : TokenScope::S_REACT_WRITE);
+        if (!$qreq->is_getlike() && $qreq->user_rating === "clearall") {
+            $scope_bits |= TokenScope::S_REACT_ADMIN;
+        }
+        if (!$user->scope_allows($scope_bits, $prow)) {
+            return JsonResult::make_scope_error($qreq, $scope_bits);
+        }
         $rrow = self::lookup_review($user, $prow, $qreq->r);
         if ($rrow instanceof JsonResult) {
             return $rrow;
         }
-        $editable = $user->can_rate_review($prow, $rrow);
-        if ($qreq->method() !== "GET") {
+        $rater = $rrow->rater($user);
+        if (!$qreq->is_getlike()) {
             if ($qreq->user_rating === "clearall") {
-                if (!$user->can_manage_reviews($prow)) {
+                if (!$user->is_admin($prow)) {
                     return JsonResult::make_permission_error();
                 }
                 $rating = -1;
             } else {
-                if (!$editable) {
+                if (!$rater) {
                     return JsonResult::make_permission_error();
                 }
                 $rating = ReviewInfo::parse_rating($qreq->user_rating);
@@ -77,9 +85,9 @@ class ReviewMeta_API {
             if ($rating < 0) {
                 $user->conf->qe("delete from ReviewRating where paperId=? and reviewId=?", $prow->paperId, $rrow->reviewId);
             } else if ($rating === 0) {
-                $user->conf->qe("delete from ReviewRating where paperId=? and reviewId=? and contactId=?", $prow->paperId, $rrow->reviewId, $user->contactId);
+                $user->conf->qe("delete from ReviewRating where paperId=? and reviewId=? and contactId=?", $prow->paperId, $rrow->reviewId, $rater->contactId);
             } else {
-                $user->conf->qe("insert into ReviewRating set paperId=?, reviewId=?, contactId=?, rating=? on duplicate key update rating=?", $prow->paperId, $rrow->reviewId, $user->contactId, $rating, $rating);
+                $user->conf->qe("insert into ReviewRating set paperId=?, reviewId=?, contactId=?, rating=? on duplicate key update rating=?", $prow->paperId, $rrow->reviewId, $rater->contactId, $rating, $rating);
             }
             $rrow = $prow->fresh_review_by_id($rrow->reviewId);
         }
@@ -87,8 +95,8 @@ class ReviewMeta_API {
         if ($user->can_view_review_ratings($prow, $rrow)) {
             $jr->content["ratings"] = ReviewInfo::unparse_rating_json(...$rrow->ratings());
         }
-        if ($editable) {
-            $jr->content["user_rating"] = ReviewInfo::unparse_rating_json($rrow->rating_by_rater($user));
+        if ($rater) {
+            $jr->content["user_rating"] = ReviewInfo::unparse_rating_json($rrow->rating_by_rater($rater));
         }
         return $jr;
     }

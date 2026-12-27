@@ -4,6 +4,7 @@
 
 class Basics_SettingParser extends SettingParser {
     static function print_names(SettingValues $sv) {
+        SiteURL_SettingParser::print_site_url($sv);
         $sv->print_entry_group("conference_abbreviation", null, [
             "hint" => "Examples: “HotOS XIV”, “NSDI '14”"
         ]);
@@ -11,7 +12,7 @@ class Basics_SettingParser extends SettingParser {
             "hint" => "Example: “14th Workshop on Hot Topics in Operating Systems”"
         ]);
         $sv->print_entry_group("conference_url", null, [
-            "hint" => "Example: “https://yourconference.org/”"
+            "hint" => "Optional URL for a site with public-facing information about your event.<br>Example: “https://yourconference.org”"
         ]);
     }
 
@@ -26,7 +27,7 @@ class Basics_SettingParser extends SettingParser {
             && $sv->conf->contactdb()) {
             $sv->register_cleanup_function("update_shortName", function () use ($sv) {
                 $conf = $sv->conf;
-                Dbl::ql($conf->contactdb(), "update Conferences set shortName=?, longName=? where dbName=?", $conf->short_name, $conf->long_name, $conf->dbname);
+                Dbl::ql($conf->contactdb(), "update Conferences set shortName=?, longName=? where confuid=?", $conf->short_name, $conf->long_name, $conf->cdb_confuid());
             });
         }
         return true;

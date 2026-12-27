@@ -1,6 +1,6 @@
 <?php
 // tokeninfo.php -- HotCRP token management
-// Copyright (c) 2006-2025 Eddie Kohler; see LICENSE.
+// Copyright (c) 2006-2026 Eddie Kohler; see LICENSE.
 
 class TokenInfo {
     /** @var Conf
@@ -60,8 +60,10 @@ class TokenInfo {
      * @readonly */
     public $lookupKey;
 
-    /** @var ?string */
-    public $email;
+    /** Not in the Capability table; occasionally joined
+     * @var ?string */
+    protected $email;
+
     /** @var ?Contact|false */
     private $_user = false;
     /** @var ?string */
@@ -76,6 +78,16 @@ class TokenInfo {
     private $_joutputData;
     /** @var int */
     private $_changes;
+    /** @var ?int */
+    private $_cas_timeInvalid;
+    /** @var ?int */
+    private $_cas_timeExpires;
+    /** @var ?int */
+    private $_useCount_incr;
+
+    const SALT_PREFIX = "hc";
+    const SALT_MIN_LENGTH = 12;
+    const SALT_MAX_LENGTH = 255;
 
     const RESETPASSWORD = 1;
     const CHANGEEMAIL = 2;
@@ -88,10 +100,15 @@ class TokenInfo {
     const OAUTHCODE = 9;
     const MANAGEEMAIL = 10;
     const ALERT = 11;
+    const OAUTHREFRESH = 12;
+    const OAUTHCLIENT = 13;
 
-    const CHF_TIMES = 1;
-    const CHF_DATA = 2;
-    const CHF_OUTPUT = 4;
+    const CHF_UID = 1;
+    const CHF_INVALID = 2;
+    const CHF_DATA = 4;
+    const CHF_OUTPUT = 8;
+    const CHF_EXPIRES = 16;
+    const CHF_USE_INCR = 32;
 
     /** @param ?int $capabilityType */
     function __construct(Conf $conf, $capabilityType = null) {
@@ -113,30 +130,8 @@ class TokenInfo {
      * @return $this
      * @suppress PhanAccessReadOnlyProperty */
     final function set_contactdb($is_cdb) {
-        assert($this->_user === false && !$this->contactId);
+        assert($this->is_cdb === null);
         $this->is_cdb = $is_cdb;
-        return $this;
-    }
-
-    /** @return $this
-     * @suppress PhanAccessReadOnlyProperty */
-    final function set_user(Contact $user) {
-        assert(!$this->is_cdb && !$this->stored());
-        $this->is_cdb = false;
-        $this->contactId = $user->contactId > 0 ? $user->contactId : 0;
-        $this->email = $user->email;
-        $this->_user = $user;
-        return $this;
-    }
-
-    /** @return $this
-     * @suppress PhanAccessReadOnlyProperty */
-    final function set_cdb_user(Contact $user) {
-        assert($user->contactDbId > 0 && !$this->stored());
-        $this->is_cdb = true;
-        $this->contactId = $user->contactDbId > 0 ? $user->contactDbId : 0;
-        $this->email = $user->email;
-        $this->_user = $user;
         return $this;
     }
 
@@ -144,8 +139,31 @@ class TokenInfo {
      * @return $this
      * @suppress PhanAccessReadOnlyProperty */
     final function set_user_id($uid) {
-        assert(!$this->is_cdb && !$this->stored());
+        assert(!$this->contactId && $uid >= 0);
         $this->contactId = $uid;
+        $this->_changes |= self::CHF_UID;
+        return $this;
+    }
+
+    /** @param ?bool $is_cdb
+     * @return $this
+     * @suppress PhanAccessReadOnlyProperty */
+    final function set_user_from(Contact $user, $is_cdb) {
+        assert(!$this->contactId);
+        if ($this->is_cdb === null) {
+            $this->is_cdb = $is_cdb ?? $user->is_cdb_user();
+        }
+        if (!$this->is_cdb) {
+            $user->ensure_account_here();
+        }
+        $uid = $this->is_cdb ? $user->contactDbId : $user->contactId;
+        if ($uid <= 0) {
+            throw new Exception("TokenInfo::set_user_from: Failed to create user");
+        }
+        $this->contactId = $uid;
+        $this->email = $user->email;
+        $this->_user = $user;
+        $this->_changes |= self::CHF_UID;
         return $this;
     }
 
@@ -154,6 +172,14 @@ class TokenInfo {
     final function set_paper(?PaperInfo $prow) {
         assert(!$this->stored());
         $this->paperId = $prow ? $prow->paperId : 0;
+        return $this;
+    }
+
+    /** @return $this
+     * @suppress PhanAccessReadOnlyProperty */
+    final function set_pid(int $pid) {
+        assert(!$this->stored() && $pid >= -2);
+        $this->paperId = $pid;
         return $this;
     }
 
@@ -204,7 +230,8 @@ class TokenInfo {
     final function set_invalid_at($t) {
         if ($t !== $this->timeInvalid) {
             $this->timeInvalid = $t;
-            $this->_changes |= self::CHF_TIMES;
+            $this->_cas_timeInvalid = null;
+            $this->_changes |= self::CHF_INVALID;
         }
         return $this;
     }
@@ -230,11 +257,18 @@ class TokenInfo {
         return $this;
     }
 
-    /** @param int $seconds
-     * @return $this */
+    /** Move the invalid time later. On a stored token, `update()` applies
+     * the extension only if the stored invalid time is still the one loaded.
+     * @param int $seconds
+     * @return $this
+     * @suppress PhanAccessReadOnlyProperty */
     final function extend_validity($seconds) {
         if ($this->timeInvalid > 0 && $this->timeInvalid < Conf::$now + $seconds) {
-            $this->set_invalid_at(Conf::$now + $seconds);
+            if ($this->stored() && ($this->_changes & self::CHF_INVALID) === 0) {
+                $this->_cas_timeInvalid = $this->timeInvalid;
+            }
+            $this->timeInvalid = Conf::$now + $seconds;
+            $this->_changes |= self::CHF_INVALID;
         }
         return $this;
     }
@@ -245,7 +279,8 @@ class TokenInfo {
     final function set_expires_at($t) {
         if ($t !== $this->timeExpires) {
             $this->timeExpires = $t;
-            $this->_changes |= self::CHF_TIMES;
+            $this->_cas_timeExpires = null;
+            $this->_changes |= self::CHF_EXPIRES;
         }
         return $this;
     }
@@ -263,11 +298,18 @@ class TokenInfo {
         return $this->set_expires_in($seconds);
     }
 
-    /** @param int $seconds
-     * @return $this */
+    /** Move the expiration time later. On a stored token, `update()` applies
+     * the extension only if the stored expiration time is still the one loaded.
+     * @param int $seconds
+     * @return $this
+     * @suppress PhanAccessReadOnlyProperty */
     final function extend_expiry($seconds) {
         if ($this->timeExpires > 0 && $this->timeExpires < Conf::$now + $seconds) {
-            $this->set_expires_at(Conf::$now + $seconds);
+            if ($this->stored() && ($this->_changes & self::CHF_EXPIRES) === 0) {
+                $this->_cas_timeExpires = $this->timeExpires;
+            }
+            $this->timeExpires = Conf::$now + $seconds;
+            $this->_changes |= self::CHF_EXPIRES;
         }
         return $this;
     }
@@ -282,7 +324,7 @@ class TokenInfo {
 
     /** @param bool $is_cdb
      * @suppress PhanAccessReadOnlyProperty */
-    function incorporate(Conf $conf, $is_cdb) {
+    private function incorporate(Conf $conf, $is_cdb) {
         $this->conf = $conf;
         $this->is_cdb = $is_cdb;
         $this->capabilityType = (int) $this->capabilityType;
@@ -315,27 +357,34 @@ class TokenInfo {
     }
 
     /** @param ?string $token
+     * @param bool $is_cdb
      * @return ?TokenInfo */
-    static function find($token, Conf $conf) {
-        if ($token === null || strlen($token) < 5) {
+    static function find_from($token, Conf $conf, $is_cdb) {
+        $db = $is_cdb ? $conf->contactdb() : $conf->dblink;
+        if ($token === null
+            || strlen($token) < self::SALT_MIN_LENGTH
+            || strlen($token) > self::SALT_MAX_LENGTH
+            || !$db) {
             return null;
         }
-        $result = Dbl::qe($conf->dblink, "select * from Capability where salt=?", $token);
-        $cap = self::fetch($result, $conf, false);
+        $extra = $is_cdb ? ", (select email from ContactInfo where contactDbId=Capability.contactId) email" : "";
+        $result = Dbl::qe($db, "select *{$extra} from Capability where salt=?", $token);
+        $cap = self::fetch($result, $conf, $is_cdb);
         $result->close();
         return $cap;
     }
 
     /** @param ?string $token
      * @return ?TokenInfo */
+    static function find($token, Conf $conf) {
+        return self::find_from($token, $conf, false);
+    }
+
+    /** @param ?string $token
+     * @return ?TokenInfo
+     * @deprecated */
     static function find_cdb($token, Conf $conf) {
-        if ($token === null || strlen($token) < 5 || !($cdb = $conf->contactdb())) {
-            return null;
-        }
-        $result = Dbl::qe($cdb, "select *, (select email from ContactInfo where contactDbId=Capability.contactId) email from Capability where salt=?", $token);
-        $cap = self::fetch($result, $conf, true);
-        $result->close();
-        return $cap;
+        return self::find_from($token, $conf, true);
     }
 
     /** @param string $token
@@ -344,7 +393,7 @@ class TokenInfo {
      * @return ?TokenInfo
      * @deprecated */
     static function find_active($token, $capabilityType, Conf $conf, $is_cdb = false) {
-        $tok = $is_cdb ? self::find_cdb($token, $conf) : self::find($token, $conf);
+        $tok = self::find_from($token, $conf, $is_cdb);
         return $tok && $tok->is_active($capabilityType) ? $tok : null;
     }
 
@@ -364,12 +413,47 @@ class TokenInfo {
     }
 
 
+    /** Return the time at which this token stops being active, or 0 if it
+     * never does. `timeInvalid` is normally the earlier time; `timeExpires`
+     * is when the token’s row is removed.
+     * @return int */
+    final function inactive_at() {
+        if ($this->timeInvalid > 0 && $this->timeExpires > 0) {
+            return min($this->timeInvalid, $this->timeExpires);
+        }
+        return $this->timeInvalid > 0 ? $this->timeInvalid : $this->timeExpires;
+    }
+
+    const ABBREVIATION_PREFIX = 0;
+    const ABBREVIATION_ELLIPSIS = 1;
+    /** Abbreviated token salt, used for correlation across logs.
+     * @param int $type
+     * @return string */
+    final function abbreviation($type = 0) {
+        $s = substr($this->salt, 0, 12);
+        if ($type === self::ABBREVIATION_ELLIPSIS
+            && strlen($this->salt) > 12) {
+            $s .= "…";
+        }
+        return $s;
+    }
+
     /** @param ?int $capabilityType
      * @return bool */
     final function is_active($capabilityType = null) {
         return ($capabilityType === null || $this->capabilityType === $capabilityType)
             && ($this->timeExpires === 0 || $this->timeExpires > Conf::$now)
             && ($this->timeInvalid === 0 || $this->timeInvalid > Conf::$now);
+    }
+
+    /** @return ?string */
+    final function email() {
+        if ($this->email !== null) {
+            return $this->email;
+        } else if (($u = $this->user())) {
+            return $u->email;
+        }
+        return null;
     }
 
     /** @return ?Contact */
@@ -399,9 +483,15 @@ class TokenInfo {
 
     /** @return string */
     final function instantiate_token() {
-        return preg_replace_callback('/\[(\d+)\]/', function ($m) {
-            return base48_encode(random_bytes(intval($m[1])));
-        }, $this->_token_pattern);
+        while (true) {
+            $s = preg_replace_callback('/\[(\d+)\]/', function ($m) {
+                return base48_encode(random_bytes(intval($m[1])));
+            }, $this->_token_pattern);
+            if (!str_starts_with($this->_token_pattern, "[")
+                || !str_starts_with($s, self::SALT_PREFIX)) {
+                return $s;
+            }
+        }
     }
 
     /** @return $this
@@ -419,7 +509,9 @@ class TokenInfo {
         $need_salt = !$this->salt;
         assert(!$need_salt || $this->_token_pattern);
         $changes = $this->_changes;
+        $useCount_incr = $this->_useCount_incr;
         $this->_changes = 0;
+        $this->_useCount_incr = null;
 
         $qf = "";
         $qv = [
@@ -455,6 +547,10 @@ class TokenInfo {
             if ($need_salt) {
                 $this->salt = $this->instantiate_token();
             }
+            if (strlen($this->salt) < self::SALT_MIN_LENGTH
+                || strlen($this->salt) > self::SALT_MAX_LENGTH) {
+                break;
+            }
             $qv[0] = $this->salt;
             $qv[1] = Conf::$now;
             $result = Dbl::qe($this->dblink(), "insert into Capability (salt, timeCreated, capabilityType, contactId, paperId, timeUsed, useCount, timeInvalid, timeExpires, data, dataOverflow{$qf}) values ?v", [$qv]);
@@ -475,13 +571,17 @@ class TokenInfo {
             $this->salt = null;
         }
         $this->_changes = $changes;
+        $this->_useCount_incr = $useCount_incr;
         return $this;
     }
 
     /** @param ?string $key
      * @return mixed */
     final function data($key = null) {
-        $this->_jdata = $this->_jdata ?? json_decode_object($this->data);
+        if ($this->_jdata === null) {
+            $j = $this->data ? json_decode($this->data) : null;
+            $this->_jdata = is_object($j) ? $j : null;
+        }
         return $key ? $this->_jdata->$key ?? null : $this->_jdata;
     }
 
@@ -504,7 +604,10 @@ class TokenInfo {
     /** @param ?string $key
      * @return mixed */
     final function input($key = null) {
-        $this->_jinputData = $this->_jinputData ?? json_decode_object($this->inputData);
+        if ($this->_jinputData === null) {
+            $j = $this->inputData ? json_decode($this->inputData) : null;
+            $this->_jinputData = is_object($j) ? $j : null;
+        }
         return $key ? $this->_jinputData->$key ?? null : $this->_jinputData;
     }
 
@@ -519,9 +622,30 @@ class TokenInfo {
         if ($within_sec === null || $this->timeUsed + $within_sec <= Conf::$now) {
             $this->timeUsed = Conf::$now;
             ++$this->useCount;
-            $this->_changes |= self::CHF_TIMES;
+            $this->_useCount_incr = ($this->_useCount_incr ?? 0) + 1;
+            $this->_changes |= self::CHF_USE_INCR;
         }
         return $this;
+    }
+
+    /** Atomically consume the single use this token is good for.
+     *
+     * Returns true for the first caller and false for every later one, even
+     * when the callers overlap: this is one conditional UPDATE, so the
+     * database picks the winner. Reading a flag and then writing it back
+     * cannot do that — two requests redeeming the same authorization code
+     * would both find it unconsumed and both succeed — and a second redemption
+     * is exactly the signal that the code reached someone it should not have.
+     * @return bool
+     * @suppress PhanAccessReadOnlyProperty */
+    final function consume() {
+        assert(!!$this->salt);
+        $result = Dbl::qe($this->dblink(), "update Capability set useCount=useCount+1 where salt=? and useCount=0", $this->salt);
+        if ($result->affected_rows <= 0) {
+            return false;
+        }
+        $this->useCount = 1;
+        return true;
     }
 
     /** @param ?string $data
@@ -538,7 +662,7 @@ class TokenInfo {
      * @suppress PhanAccessReadOnlyProperty */
     final function assign_data($data) {
         if ($data !== null && !is_string($data)) {
-            $data = json_encode_db($data);
+            $data = json_encode_db($data, JSON_INVALID_UTF8_SUBSTITUTE);
         }
         /** @phan-suppress-next-line PhanAccessReadOnlyProperty */
         $this->data = $data;
@@ -567,13 +691,25 @@ class TokenInfo {
     /** @return bool */
     final function update() {
         assert($this->capabilityType > 0 && !!$this->salt);
-        if (($this->_changes ?? 0) === 0) {
+        if (!$this->need_update()) {
             return false;
         }
         $qf = $qv = [];
-        if (($this->_changes & self::CHF_TIMES) !== 0) {
-            array_push($qf, "timeUsed=?", "useCount=?", "timeInvalid=?", "timeExpires=?");
-            array_push($qv, $this->timeUsed, $this->useCount, $this->timeInvalid, $this->timeExpires);
+        if (($this->_changes & self::CHF_UID) !== 0) {
+            $qf[] = "contactId=?";
+            $qv[] = $this->contactId;
+        }
+        // Use and validity are written separately, so a request that loaded
+        // the token before a concurrent revocation cannot restore validity.
+        if (($this->_changes & self::CHF_USE_INCR) !== 0) {
+            array_push($qf, "timeUsed=greatest(timeUsed,?)", "useCount=useCount+?");
+            array_push($qv, $this->timeUsed, $this->_useCount_incr);
+        }
+        if (($this->_changes & self::CHF_INVALID) !== 0) {
+            self::push_time_update($qf, $qv, "timeInvalid", $this->timeInvalid, $this->_cas_timeInvalid);
+        }
+        if (($this->_changes & self::CHF_EXPIRES) !== 0) {
+            self::push_time_update($qf, $qv, "timeExpires", $this->timeExpires, $this->_cas_timeExpires);
         }
         if (($this->_changes & self::CHF_DATA) !== 0) {
             array_push($qf, "`data`=?", "dataOverflow=?");
@@ -593,7 +729,23 @@ class TokenInfo {
             return false;
         }
         $this->_changes = 0;
+        $this->_cas_timeInvalid = $this->_cas_timeExpires = $this->_useCount_incr = null;
         return true;
+    }
+
+    /** @param list<string> &$qf
+     * @param list<mixed> &$qv
+     * @param string $column
+     * @param int $value
+     * @param ?int $cas */
+    static private function push_time_update(&$qf, &$qv, $column, $value, $cas) {
+        if ($cas === null) {
+            $qf[] = "{$column}=?";
+            $qv[] = $value;
+        } else {
+            $qf[] = "{$column}=if({$column}=?,?,{$column})";
+            array_push($qv, $cas, $value);
+        }
     }
 
     final function delete() {

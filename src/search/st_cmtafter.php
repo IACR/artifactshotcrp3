@@ -27,11 +27,11 @@ class CmtAfter_SearchTerm extends SearchTerm {
         return new CmtAfter_SearchTerm($srch->user, $cm, $t);
     }
     function sqlexpr(SearchQueryInfo $sqi) {
-        $sqi->add_comment_signature_columns();
+        $sqi->want_comment_skeletons();
         if ($this->cm->test(0)) {
             return "true";
         }
-        return "exists(select * from PaperComment where paperId=Paper.paperId and timeModified>={$this->time})";
+        return "exists (select * from PaperComment where paperId=Paper.paperId and timeModified>={$this->time})=1";
     }
     function test(PaperInfo $row, $xinfo) {
         $n = 0;
@@ -40,5 +40,8 @@ class CmtAfter_SearchTerm extends SearchTerm {
                 ++$n;
         }
         return $this->cm->test($n);
+    }
+    function about() {
+        return self::ABOUT_COMMENTS;
     }
 }

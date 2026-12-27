@@ -6,7 +6,7 @@ class ResponseRound {
     /** @var bool */
     public $unnamed = false;
     /** @var string */
-    public $name;
+    public $name;              // round name; "1" if unnamed
     /** @var int */
     public $id;
     /** @var bool */
@@ -53,9 +53,24 @@ class ResponseRound {
         }
         if ($this->_condition_term === null) {
             $s = new PaperSearch($prow->conf->root_user(), $this->condition);
+            $s->set_use_viewer_permissions(true);
             $this->_condition_term = $s->full_term();
         }
         return $this->_condition_term->test($prow, null);
+    }
+
+    /** @param int $boundary
+     * @return int */
+    function closest_deadline_after($boundary) {
+        $t = $this->open >= $boundary ? $this->open : PHP_INT_MAX;
+        if ($this->open > 0) {
+            if ($this->done >= $boundary) {
+                $t = min($t, $this->done);
+            } else if ($this->done + $this->grace >= $boundary) {
+                $t = min($t, $this->done + $this->grace);
+            }
+        }
+        return $t;
     }
 
     /** @return bool */
@@ -87,12 +102,22 @@ class ResponseRound {
     }
 
     /** @return string */
-    function instructions(Conf $conf) {
+    function id_name() {
+        return $this->unnamed ? "response" : $this->name . "response";
+    }
+
+    /** Return the expanded instructions as Ftext.
+     * @return string */
+    function instructions_ftext(Conf $conf) {
         $wl = new FmtArg("wordlimit", $this->wordlimit);
         if ($this->instructions !== null) {
-            return $conf->_x($this->instructions, $wl);
-        } else {
-            return $conf->_i("resp_instrux", $wl) ?? "";
+            return $conf->_x("<6>{$this->instructions}", $wl);
         }
+        return $conf->_i("resp_instrux", $wl) ?? "";
+    }
+
+    /** @return string */
+    function instructions(Conf $conf) {
+        return Ftext::as(5, $this->instructions_ftext($conf));
     }
 }

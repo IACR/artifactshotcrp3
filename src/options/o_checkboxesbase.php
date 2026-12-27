@@ -76,9 +76,18 @@ abstract class CheckboxesBase_PaperOption extends PaperOption {
         }
     }
 
-    function value_export_json(PaperValue $ov, PaperExport $pex) {
+    /** @return list<int> */
+    function sorted_value_list(PaperValue $ov) {
         $vs = $ov->value_list();
-        if (!empty($vs) && !$pex->use_ids) {
+        if (count($vs) > 1) {
+            $this->topic_set()->sort($vs);
+        }
+        return $vs;
+    }
+
+    function value_export_json(PaperValue $ov, PaperExport $pex) {
+        $vs = $this->sorted_value_list($ov);
+        if (!empty($vs)) {
             $tmap = $this->topic_set();
             $vs = array_map(function ($t) use ($tmap) { return $tmap[$t]; }, $vs);
         }
@@ -97,18 +106,17 @@ abstract class CheckboxesBase_PaperOption extends PaperOption {
         foreach ($this->topic_set() as $tid => $tname) {
             $v = $qreq["{$this->formid}:{$tid}"] ?? "";
             if ($v !== "" && $v !== "0") {
-                $vs[] = $tid;
+                $vs[$tid] = null;
             }
         }
         $v = $qreq[$this->formid] ?? "";
         if ($v !== "" && $v !== "0" && ctype_digit($v)) {
             $tid = intval($v);
-            if ($this->topic_set()->name($tid) !== null
-                && !in_array($tid, $vs, true)) {
-                $vs[] = $tid;
+            if ($this->topic_set()->name($tid) !== null) {
+                $vs[$tid] = null;
             }
         }
-        return PaperValue::make_multi($prow, $this, $vs, array_fill(0, count($vs), null));
+        return PaperValue::make_multi($prow, $this, array_keys($vs), array_values($vs));
     }
 
     function parse_json_user(PaperInfo $prow, $j, Contact $user) {
@@ -134,7 +142,7 @@ abstract class CheckboxesBase_PaperOption extends PaperOption {
         foreach ($j as $tk) {
             if (is_int($tk)) {
                 if (isset($topicset[$tk])) {
-                    $vs[] = $tk;
+                    $vs[$tk] = null;
                 } else {
                     $badvs[] = $tk;
                 }
@@ -143,8 +151,9 @@ abstract class CheckboxesBase_PaperOption extends PaperOption {
             } else if (($tk = trim($tk)) !== "") {
                 $tid = $topicset->find_exact($tk);
                 if ($tid !== null) {
-                    $vs[] = $tid;
-                } else if (empty($tids) && $topicset->auto_add()) {
+                    $vs[$tid] = null;
+                } else if ($topicset->auto_add()
+                           && !$topicset->find_exact_ambiguous()) {
                     $newvs[] = $tk;
                     $topicset->mark_auto_add($tk);
                 } else {
@@ -153,7 +162,7 @@ abstract class CheckboxesBase_PaperOption extends PaperOption {
             }
         }
 
-        $ov = PaperValue::make_multi($prow, $this, $vs, array_fill(0, count($vs), null));
+        $ov = PaperValue::make_multi($prow, $this, array_keys($vs), array_values($vs));
         if (!empty($badvs)) {
             $ov->set_anno("bad_values", $badvs);
         }
@@ -255,30 +264,44 @@ abstract class CheckboxesBase_PaperOption extends PaperOption {
     }
 
     function render(FieldRender $fr, PaperValue $ov) {
-        $vs = $ov->value_list();
-        if (!empty($vs)) {
-            $interests = $this->interests($fr->user);
-            $keyword = $fr->user && $fr->user->isPC ? $this->search_keyword() : null;
-            $lenclass = count($vs) < 4 ? "long" : "short";
-            $topicset = $this->topic_set();
-            $ts = [];
-            foreach ($vs as $tid) {
-                $t = '<li class="topicti';
-                if ($interests) {
-                    $t .= ' topic' . ($interests[$tid] ?? 0);
-                }
-                $tname = $topicset->name($tid);
-                $x = $topicset->unparse_name_html($tid);
-                if ($keyword !== null) {
-                    $x = Ht::link($x, $this->conf->hoturl("search", ["q" => "{$keyword}:" . SearchWord::quote($tname)]), ["class" => "q"]);
-                }
-                $ts[] = "{$t}\">{$x}</li>";
-                $lenclass = TopicSet::max_topici_lenclass($lenclass, $tname);
-            }
-            $fr->title = $this->title(new FmtArg("count", count($ts)));
-            $fr->set_html("<ul class=\"topict topict-{$lenclass}\">" . join("", $ts) . '</ul>');
-            $fr->value_long = true;
+        $vs = $this->sorted_value_list($ov);
+        if (empty($vs)) {
+            return;
+        } else if ($fr->want(FieldRender::CFTEXT)) {
+            $this->render_text($fr, $vs);
+            return;
         }
+        $interests = $this->interests($fr->user);
+        $keyword = $fr->user && $fr->user->isPC ? $this->search_keyword() : null;
+        $lenclass = count($vs) < 4 ? "long" : "short";
+        $topicset = $this->topic_set();
+        $ts = [];
+        foreach ($vs as $tid) {
+            $t = '<li class="topicti';
+            if ($interests) {
+                $t .= ' topic' . ($interests[$tid] ?? 0);
+            }
+            $tname = $topicset->name($tid);
+            $x = $topicset->unparse_name_html($tid);
+            if ($keyword !== null) {
+                $x = $this->conf->hotlink($x, "search", ["q" => "{$keyword}:" . SearchWord::quote($tname)], ["class" => "q"]);
+            }
+            $ts[] = "{$t}\">{$x}</li>";
+            $lenclass = TopicSet::max_topici_lenclass($lenclass, $tname);
+        }
+        $fr->title = $this->title(new FmtArg("count", count($ts)));
+        $fr->set_html("<ul class=\"topict topict-{$lenclass}\">" . join("", $ts) . '</ul>');
+        $fr->value_long = true;
+    }
+
+    /** @param list<int> $vs */
+    private function render_text(FieldRender $fr, $vs) {
+        $ts = [];
+        $topicset = $this->topic_set();
+        foreach ($vs as $tid) {
+            $ts[] = $topicset->name($tid);
+        }
+        $fr->set_text(join("\n", $ts));
     }
 
     function parse_search(SearchWord $sword, PaperSearch $srch) {

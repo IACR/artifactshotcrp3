@@ -164,9 +164,6 @@ class FmtContext {
     /** @var ?int */
     public $pos;
 
-    /** @var ?bool */
-    static private $complained;
-
     /** @param Fmt $fmt
      * @param ?string $context
      * @param list $args */
@@ -183,14 +180,25 @@ class FmtContext {
         return $this;
     }
 
-    /** @param string $detail
+    /** @param string $ftext
      * @return array{?int,string} */
-    function complain($detail) {
-        if (!self::$complained) {
-            self::$complained = true;
-            error_log("invalid Fmt replacement: {$detail}\n" . debug_string_backtrace());
-        }
+    function complain($ftext) {
+        $this->fmt->handle_error($ftext);
         return [0, "ERROR"];
+    }
+
+    /** Apply `:plural WORD`. WORD is text from the message, so the result
+     * has the message’s format.
+     * @param string $fspec
+     * @param mixed $value
+     * @param -1|0|1 $expansion
+     * @return array{?int,mixed} */
+    private function apply_plural($fspec, $value, $expansion) {
+        $arg = ltrim(substr($fspec, 8));
+        if (strpbrk($arg, "<>&\"") !== false) {
+            return $this->complain("<0>{$fspec} expected text");
+        }
+        return [$this->format, plural_word($value, $this->expand($arg, $expansion))];
     }
 
     /** @param string $fspec
@@ -201,6 +209,8 @@ class FmtContext {
     private function apply_fmtspec_array($fspec, $vformat, $value, $expansion) {
         if ($fspec === ":list") {
             return [$vformat, commajoin($value)];
+        } else if (str_starts_with($fspec, ":list ")) {
+            return [$vformat, commajoin($value, substr($fspec, 6))];
         } else if ($fspec === ":lcrestlist") {
             for ($i = 1; $i < count($value); ++$i) {
                 if (is_string($value[$i])) {
@@ -217,7 +227,7 @@ class FmtContext {
                 if ($i < $n - 1 && $n > 2) {
                     $v .= ",";
                 }
-                if ($this->format === 5) {
+                if ($this->format === 5 || $this->format === 6) {
                     $v = "<span class=\"nb\">{$v}</span>";
                 }
                 if ($i < $n - 1) {
@@ -236,10 +246,9 @@ class FmtContext {
             unset($x);
             return [$vformat, commajoin($a)];
         } else if (str_starts_with($fspec, ":plural ")) {
-            $word = $this->expand(ltrim(substr($fspec, 8)), $expansion);
-            return [$vformat, plural_word(count($value), substr($fspec, 8))];
+            return $this->apply_plural($fspec, $value, $expansion);
         }
-        return $this->complain("{$fspec} does not expect array");
+        return $this->complain("<0>{$fspec} does not expect array");
     }
 
     /** @param string $fspec
@@ -265,23 +274,21 @@ class FmtContext {
             if ($value instanceof DateTimeInterface) {
                 $value = $value->getTimestamp();
             } else if (!is_int($value)) {
-                return $this->complain("unexpected value type for `{$fspec}`");
+                return $this->complain("<0>unexpected value type for `{$fspec}`");
             }
             if ($this->fmt->conf) {
-                if ($fspec === ":expandedtime" && ($this->format ?? 5) === 5) {
+                if ($fspec === ":expandedtime" && (($this->format ?? 5) === 5 || $this->format === 6)) {
                     return [5, $this->fmt->conf->unparse_time_with_local_span($value)];
-                } else {
-                    return [0, $this->fmt->conf->unparse_time_long($value)];
                 }
+                return [0, $this->fmt->conf->unparse_time_long($value)];
             } else if ($value <= 0) {
                 return [0, "N/A"];
-            } else {
-                return [0, date("l j M Y g:i:sa", $value)];
             }
+            return [0, date("l j M Y g:i:sa", $value)];
         }
 
         if (!is_scalar($value)) {
-            return $this->complain("unexpected value type");
+            return $this->complain("<0>unexpected value type");
         }
 
         if ($fspec === ":url") {
@@ -313,15 +320,29 @@ class FmtContext {
             }
             return [$vformat, $value];
         } else if (str_starts_with($fspec, ":plural ")) {
-            $word = $this->expand(ltrim(substr($fspec, 8)), $expansion);
-            return [$vformat, plural_word($value, $word)];
+            return $this->apply_plural($fspec, $value, $expansion);
         } else if (preg_match('/\A:[-+]?\d*(?:|\.\d+)[difgGxX]\z/', $fspec)) {
             if (!is_numeric($value)) {
-                return $this->complain("{$fspec} expected number");
+                return $this->complain("<0>{$fspec} expected number");
             }
             return [$vformat, sprintf("%" . substr($fspec, 1), $value)];
         }
-        return $this->complain("unknown format specification {$fspec}");
+        return $this->complain("<0>unknown format specification {$fspec}");
+    }
+
+    /** Expand template text `$s` within this context. The template's own
+     * Ftext prefix, if any, sets the format of its replacement fields.
+     * @param string $s
+     * @param -1|0|1 $expansion
+     * @return string */
+    private function expand_template($s, $expansion) {
+        $format = $this->format;
+        $need_format = $this->need_format;
+        $this->need_format = true;
+        $t = $this->expand($s, $expansion);
+        $this->format = $format;
+        $this->need_format = $need_format;
+        return $t;
     }
 
     /** @param string $s
@@ -393,47 +414,15 @@ class FmtContext {
     private function expand_percent($s, $pos, $expansion) {
         if (preg_match('/%((?!\d)\w+)%/A', $s, $m, 0, $pos)) {
             if (($fa = Fmt::find_arg($this->args, strtolower($m[1])))) {
+                // error_log("Old percent specification (arg {$m[1]}) in Fmt");
                 return [$pos + strlen($m[0]), $fa->convert_to($this->format)];
             } else if (($imt = $this->fmt->find($this->context, strtolower($m[1]), [], null, 2))
                        && $imt->template) {
-                return [$pos + strlen($m[0]), $this->expand($imt->out, $imt->expand)];
+                // error_log("Old percent specification (template {$m[1]}) in Fmt");
+                list($format, $out) = Ftext::parse($this->expand_template($imt->out, $imt->expand));
+                return [$pos + strlen($m[0]), Ftext::convert_to($this->format, $format, $out)];
             }
         }
-
-        if ($expansion === 0
-            && count($this->args) > 0
-            && preg_match('/%(?:(\d+)(\[[^\[\]\$]*\]|)\$|)(\#[AON]?|)(\d*(?:\.\d+|))([deEifgosxXHU])/A', $s, $m, 0, $pos)) {
-            error_log("Old percent specification in Fmt: " . debug_string_backtrace());
-            $argi = $m[1] ? +$m[1] : ++$this->argnum;
-            if (($fa = Fmt::find_arg($this->args, $argi - 1))) {
-                $val = $fa->convert_to($this->format);
-                if ($m[2]) {
-                    assert(is_array($val));
-                    $val = $val[substr($m[2], 1, -1)] ?? null;
-                }
-                if ($m[3] && is_array($val)) {
-                    if ($m[3] === "#N") {
-                        $val = numrangejoin($val);
-                    } else if ($m[3] === "#O") {
-                        $val = commajoin($val, "or");
-                    } else {
-                        $val = commajoin($val, "and");
-                    }
-                }
-                $conv = $m[4];
-                if ($m[5] === "H") {
-                    $x = htmlspecialchars($conv === "" ? $val : sprintf("%{$conv}s", $val));
-                } else if ($m[5] === "U") {
-                    $x = urlencode($conv === "" ? $val : sprintf("%{$conv}s", $val));
-                } else if ($m[5] === "s" && $conv === "") {
-                    $x = (string) $val;
-                } else {
-                    $x = sprintf("%{$conv}{$m[5]}", $val);
-                }
-                return [$pos + strlen($m[0]), $x];
-            }
-        }
-
         return [$pos + 1, null];
     }
 
@@ -493,14 +482,14 @@ class FmtContext {
         if (!$fa
             && ($imt = $this->fmt->find($this->context, $m[1], [], null, 2))
             && $imt->template) {
-            list($format, $out) = Ftext::parse($this->expand($imt->out, $imt->expand));
+            list($format, $out) = Ftext::parse($this->expand_template($imt->out, $imt->expand));
             $fa = new FmtArg("", $out, $format);
         }
-        if (!$fa) {
+        if (!$fa
+            || ($m[2] && !is_array($fa->value))) {
             return [$pos + 1, null];
         }
         if ($m[2]) {
-            assert(is_array($fa->value));
             $value = $fa->value[substr($m[2], 1, -1)] ?? null;
         } else {
             $value = $fa->value;
@@ -520,7 +509,7 @@ class FmtContext {
             if ($value instanceof DateTimeInterface) {
                 list($vformat, $value) = $this->apply_fmtspec(":time", $vformat, $value, $expansion);
             } else {
-                list($vformat, $value) = $this->complain("require scalar value");
+                list($vformat, $value) = $this->complain("<0>require scalar value");
             }
         }
         return [$epos, Ftext::convert_to($this->format, $vformat, $value)];
@@ -542,6 +531,8 @@ class Fmt {
     private $_default_item;
     /** @var ?list */
     private $_sources;
+    /** @var ?callable(string) */
+    private $_error_handler;
 
     const PRIO_OVERRIDE = 1000.0;
 
@@ -555,6 +546,23 @@ class Fmt {
     /** @return $this */
     function fmt() {
         return $this;
+    }
+
+    /** Set the function called with each invalid replacement, as Ftext.
+     * Return the previous function.
+     * @param ?callable(string) $callback
+     * @return ?callable(string) */
+    function swap_error_handler($callback) {
+        $old = $this->_error_handler;
+        $this->_error_handler = $callback;
+        return $old;
+    }
+
+    /** @param string $ftext */
+    function handle_error($ftext) {
+        if ($this->_error_handler) {
+            call_user_func($this->_error_handler, $ftext);
+        }
     }
 
     /** @param int|float $p */
@@ -662,13 +670,12 @@ class Fmt {
             }
         }
         $out = $out ?? $in;
-        if ($out !== null) {
-            $im->out = $out;
-            $this->define($in ?? $out, $im);
-            return true;
-        } else {
+        if ($out === null) {
             return false;
         }
+        $im->out = $out;
+        $this->define($in ?? $out, $im);
+        return true;
     }
 
     /** @param array{string,string}|array{string,string,int}|object|array<string,mixed> $m */
@@ -787,7 +794,7 @@ class Fmt {
         }
         $cdb = $this->conf ? $this->conf->contactdb() : null;
         if ($cdb && !empty($this->_sources)) {
-            Dbl::qe($cdb, "insert into MessageSources (context, `in`, file, line, count, timestamp) values ?v ?U on duplicate key update file=?U(file), line=?U(line), count=count+1, timestamp=?U(timestamp)", $this->_sources);
+            Dbl::qe($cdb, "insert into MessageSources (context, `in`, file, line, count, timestamp) values ?v ?U on duplicate key update file=?U(file), line=?U(line), count=MessageSources.count+1, timestamp=?U(timestamp)", $this->_sources);
             $this->_sources = [];
         }
         if ($cdb && ($limit >= 1 || ($limit > 0 && mt_rand() < $limit * (mt_getrandmax() + 1)))) {
@@ -864,7 +871,8 @@ class Fmt {
         return null;
     }
 
-    /** @param string $s */
+    /** @param string $s
+     * @return mixed */
     private function resolve_requirement($s) {
         foreach ($this->_require_resolvers as $fn) {
             if (($v = call_user_func($fn, $s)))
@@ -875,7 +883,7 @@ class Fmt {
 
     /** @param string $s
      * @param list $args
-     * @param ?string &$val
+     * @param mixed &$val
      * @return bool */
     function test_requirement($s, $args, &$val) {
         $pos = 0;
@@ -919,6 +927,7 @@ class Fmt {
 
         if ($component !== null) {
             if (is_array($val)) {
+                /** @phan-suppress-next-line PhanTypeMismatchDimFetch */
                 $val = $val[$component] ?? null;
             } else if (is_object($val)) {
                 $val = $val->$component ?? null;
@@ -998,6 +1007,10 @@ class Fmt {
         $fctx->set_format($fr->value_format);
         $s = $fctx->expand($im->out, $im->expand);
         list($fr->value_format, $fr->value) = Ftext::parse($s, $fr->value_format);
+        if ($fr->value_format === 6) {
+            $fr->value_format = 5;
+            $fr->value = Ftext::clean_html($fr->value);
+        }
     }
 
     /** @param string $id

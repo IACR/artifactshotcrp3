@@ -13,6 +13,8 @@ class ISOVideoMimetype implements JsonSerializable {
     private $verbose = false;
     /** @var int */
     private $depth = 0;
+    /** @var int */
+    private $nboxes = 0;
 
     /** @var int */
     private $flags = 0;
@@ -41,6 +43,9 @@ class ISOVideoMimetype implements JsonSerializable {
     const TF_VIDEO = 2;
     const TF_ASPECT = 4;
     const TF_PREVIEW = 8;
+
+    // maximum box headers examined per file (bounds work on corrupt input)
+    const MAX_BOXES = 16384;
 
 
     private function __construct() {
@@ -74,6 +79,10 @@ class ISOVideoMimetype implements JsonSerializable {
         return $this;
     }
 
+    // Return a fragment containing file bytes [$pos,$epos), given
+    // $data->pos <= $pos. Reads aligned 32KiB chunks; extends $data in
+    // place only while it stays within 64KiB, else starts a fresh
+    // fragment, so memory does not grow with the number of boxes walked.
     /** @param ISOVideoFragment $data
      * @param int $pos
      * @param int $epos
@@ -85,7 +94,8 @@ class ISOVideoMimetype implements JsonSerializable {
         }
         $xpos = $pos & ~32767;
         $xepos = min((($epos - 1) | 32767) + 1, $this->bound);
-        if ($xpos <= $data->epos) {
+        if ($xpos <= $data->epos
+            && $xepos - $data->pos <= 65536) {
             $d = file_get_contents($this->filename, false, null, $data->epos, $xepos - $data->epos);
             if ($d === false || $data->epos + strlen($d) < $epos) {
                 return null;
@@ -102,11 +112,18 @@ class ISOVideoMimetype implements JsonSerializable {
         }
     }
 
+    // Return the box whose header is at $pos, or null if there is none.
+    // Also returns null once MAX_BOXES headers have been examined by this
+    // object, which ends every walk.
     /** @param ISOVideoFragment $data
      * @param int $pos
      * @param int $bound
      * @return ?ISOVideoBox */
     function iso_box_at($data, $pos, $bound) {
+        if ($this->nboxes >= self::MAX_BOXES) {
+            return null;
+        }
+        ++$this->nboxes;
         if ($pos + 8 > $data->epos
             && !($data = $this->ensure($data, $pos, $pos + 8))) {
             return null;
@@ -191,18 +208,19 @@ class ISOVideoMimetype implements JsonSerializable {
         if ($version === 0) {
             $timescale = Mimetype::be32at($data->s, $pos + 12 - $data->pos);
             $duration = Mimetype::be32at($data->s, $pos + 16 - $data->pos);
-            $mask = 0xFFFFFFFF;
+            $unknown = 0xFFFFFFFF;
         } else if ($version === 1) {
             $timescale = Mimetype::be32at($data->s, $pos + 20 - $data->pos);
+            // signed: all ones (unknown) reads as -1
             $duration = Mimetype::be64at($data->s, $pos + 24 - $data->pos);
-            $mask = 0xFFFFFFFFFFFFFFFF;
+            $unknown = -1;
         } else {
             return;
         }
         if ($timescale > 0) {
             $this->moov_timescale = $timescale;
         }
-        if (($duration & $mask) !== $mask) {
+        if ($duration !== $unknown && $duration >= 0) {
             $this->moov_duration = $duration;
         }
     }
@@ -242,16 +260,17 @@ class ISOVideoMimetype implements JsonSerializable {
         $track->flags = $vflags;
         if (($vflags & 0xFF000000) === 0) {
             $duration = Mimetype::be32at($data->s, $pos + 20 - $data->pos);
-            $mask = 0xFFFFFFFF;
+            $unknown = 0xFFFFFFFF;
             $xoff = 24;
         } else if (($vflags & 0xFF000000) === 0x01000000) {
+            // signed: all ones (unknown) reads as -1
             $duration = Mimetype::be64at($data->s, $pos + 28 - $data->pos);
-            $mask = 0xFFFFFFFFFFFFFFFF;
+            $unknown = -1;
             $xoff = 36;
         } else {
             return;
         }
-        if (($duration & $mask) !== $mask) {
+        if ($duration !== $unknown && $duration >= 0) {
             $track->duration = $duration;
         } else {
             $duration = null;
@@ -295,8 +314,8 @@ class ISOVideoMimetype implements JsonSerializable {
      * @param ISOVideoTrack $track */
     private function walk_hdlr($data, $pos, $bound, $track) {
         if ($bound - $pos < 24
-            || ($bound > $data->epos
-                && !($data = $this->ensure($data, $pos, $bound)))) {
+            || ($pos + 24 > $data->epos
+                && !($data = $this->ensure($data, $pos, $pos + 24)))) {
             return;
         }
         if (ord($data->s[$pos - $data->pos]) !== 0) {
@@ -348,17 +367,17 @@ class ISOVideoMimetype implements JsonSerializable {
         }
 
         // parse max_duration, etc.
-        $max_duration = 0;
-        if (($this->flags & self::F_MVEX) !== 0) {
-            $max_duration = null;
-        }
+        // max_duration stays null unless an enabled track has a known
+        // duration; fragmented movies (`mvex`) ignore track durations
+        $max_duration = null;
+        $track_durations = ($this->flags & self::F_MVEX) === 0;
         foreach ($this->tracks as $tr) {
             if (($tr->flags & 1) === 0) {
                 continue;
             }
-            if ($max_duration !== null
+            if ($track_durations
                 && $tr->duration !== null
-                && $tr->duration > $max_duration) {
+                && ($max_duration === null || $tr->duration > $max_duration)) {
                 $max_duration = $tr->duration;
             }
             if ($tr->handler === 0x76696465 /* `vide` */) {

@@ -10,15 +10,14 @@ class GetReviewBase_ListAction extends ListAction {
         $this->isform = $isform;
         $this->iszip = $iszip;
     }
-    /** @param list<array{string,string,?int}> $texts
+    /** @param list<array{int|string,string,?int}> $texts
      * @param MessageSet $ms */
     protected function finish(Contact $user, $texts, $ms) {
         if (empty($texts)) {
-            $user->conf->feedback_msg(
+            return JsonResult::make_message_list(
                 MessageItem::marked_note("<0>Nothing to download"),
                 $ms->message_list()
             );
-            return;
         }
 
         if ($ms->has_error()) {

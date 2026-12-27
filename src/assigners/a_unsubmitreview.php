@@ -13,7 +13,7 @@ class UnsubmitReview_AssignmentParser extends AssignmentParser {
         return $state->user->can_manage_reviews($prow);
     }
     function user_universe($req, AssignmentState $state) {
-        return "reviewers";
+        return self::UU_REVIEWERS;
     }
     /** @param 'pid'|'cid' $key
      * @param ?int $pid
@@ -28,6 +28,9 @@ class UnsubmitReview_AssignmentParser extends AssignmentParser {
         return $cf;
     }
     function paper_filter($contact, $req, AssignmentState $state) {
+        if (!$state->user->scope_allows(TokenScope::S_REV_READ)) {
+            return null;
+        }
         $pids = self::make_filter($state, "pid", null, $contact->contactId);
         return array_fill_keys($pids, true);
     }
@@ -39,9 +42,14 @@ class UnsubmitReview_AssignmentParser extends AssignmentParser {
         return $this->expand_any_user($prow, $req, $state);
     }
     function allow_user(PaperInfo $prow, Contact $contact, $req, AssignmentState $state) {
-        return $contact->contactId != 0;
+        // a user not found among the reviewers has no review to unsubmit
+        return $contact->contactId !== 0
+            || $contact === $state->not_found_user();
     }
     function apply(PaperInfo $prow, Contact $contact, $req, AssignmentState $state) {
+        if ($contact === $state->not_found_user()) {
+            return false;
+        }
         // parse round and reviewtype arguments
         $rarg0 = trim((string) $req["round"]);
         $oldround = null;

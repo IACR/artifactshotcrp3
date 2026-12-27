@@ -15,7 +15,10 @@ class Emoji_SearchTerm extends SearchTerm {
         $this->codes = $codes;
     }
     function sqlexpr(SearchQueryInfo $sqi) {
-        return 'exists (select * from PaperTag where paperId=Paper.paperId)';
+        if (!$this->user->can_view_tags()) {
+            return "false";
+        }
+        return 'exists (select * from PaperTag where paperId=Paper.paperId)=1';
     }
     function test(PaperInfo $row, $xinfo) {
         $tags = $row->viewable_tags($this->user);
@@ -25,11 +28,11 @@ class Emoji_SearchTerm extends SearchTerm {
         }
         return false;
     }
+    function about() {
+        return self::ABOUT_TAGS;
+    }
     function debug_json() {
         return ["type" => $this->type, "match" => $this->codes];
-    }
-    function about() {
-        return self::ABOUT_PAPER;
     }
 
     static function parse($word, SearchWord $sword, PaperSearch $srch) {
@@ -45,7 +48,7 @@ class Emoji_SearchTerm extends SearchTerm {
             $word = substr($word, 0, -1);
         }
         $star = strpos($word, "*") !== false;
-        $regex = '/\\A' . str_replace("\\*", ".*", preg_quote($word, "/")) . '\\z/i';
+        $regex = '{\\A' . Text::wildcard_pregex($word) . '\\z}i';
         $ecmap = $srch->conf->emoji_code_map();
         if (isset($ecmap[$word])) {
             $wantcode = $ecmap[$word];

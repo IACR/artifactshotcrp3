@@ -19,8 +19,8 @@ class Assign_ListAction extends ListAction {
                     "optionalreview" => "Optional review",
                     "clearreview" => "Clear review",
                     "zzz3" => null,
-                    "lead" => "Discussion lead",
-                    "shepherd" => "Shepherd"
+                    "lead" => Ftext::as(0, $pl->conf->_("<0>Discussion lead")),
+                    "shepherd" => Ftext::as(0, $pl->conf->_("<0>Shepherd"))
                 ], $qreq->assignfn, ["class" => "want-focus js-submit-action-info-assign"])
             . '<span class="fx"> &nbsp;<span class="js-assign-for">for</span> &nbsp;'
             . Ht::select("markpc", [], 0, ["data-pcselector-selected" => $qreq->markpc])
@@ -33,8 +33,7 @@ class Assign_ListAction extends ListAction {
             if ($t !== "s" && $t !== "accepted") {
                 $t = "all";
             }
-            $q = join("+", $ssel->selection());
-            $user->conf->redirect_hoturl("autoassign", "q={$q}&t={$t}&pap={$q}");
+            $qreq->redirect_hoturl("autoassign", ["q" => $ssel->unparse_search(), "t" => $t]);
         }
 
         $mpc = (string) $qreq->markpc;
@@ -65,7 +64,6 @@ class Assign_ListAction extends ListAction {
         $assignset->enable_papers($ssel->selection());
         $assignset->parse($text);
         $assignset->execute();
-        $assignset->feedback_msg(AssignmentSet::FEEDBACK_ASSIGN);
-        return null;
+        return JsonResult::make_message_list($assignset->feedback_message_list(AssignmentSet::FEEDBACK_ASSIGN));
     }
 }

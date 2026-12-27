@@ -31,11 +31,11 @@ class ReviewerList_PaperColumn extends PaperColumn {
             && $pl->conf->has_topics();
         $this->pref = ($this->view_option("pref") ?? $this->topics ?? false)
             && $pl->user->allow_view_preference(null);
-        $pl->qopts["reviewSignatures"] = true;
+        $pl->sqi->want_reviewSignatures();
         if ($this->pref) {
-            $pl->qopts["allReviewerPreference"] = true;
+            $pl->sqi->want_allReviewerPreference();
             if ($this->topics && $pl->conf->has_topics()) {
-                $pl->qopts["topics"] = true;
+                $pl->sqi->want_topics();
             }
         }
         if ($pl->conf->review_blindness() === Conf::BLIND_OPTIONAL
@@ -47,7 +47,7 @@ class ReviewerList_PaperColumn extends PaperColumn {
         $nhlt = 0;
         $hlt = [];
         foreach ($pl->search->group_slice_terms() as $gt) {
-            if ($gt->about() === SearchTerm::ABOUT_REVIEW) {
+            if ($gt->about() & SearchTerm::ABOUT_REVIEW) {
                 $hlt[] = $gt;
                 ++$nhlt;
             } else {
@@ -76,7 +76,8 @@ class ReviewerList_PaperColumn extends PaperColumn {
                     $tv = $this->topics ? $prow->topic_interest_score($xrow->contactId) : null;
                     $t .= " " . $pf->unparse_span($tv);
                 }
-                if (($hlt = $this->hlterms[$prow->_search_group] ?? null)
+                if ($prow->_search_group !== null
+                    && ($hlt = $this->hlterms[$prow->_search_group] ?? null)
                     && $hlt->test($prow, $xrow)) {
                     $t = "<span class=\"highlightmark taghh\">{$t}</span>";
                 }

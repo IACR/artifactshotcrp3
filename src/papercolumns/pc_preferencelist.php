@@ -19,9 +19,9 @@ class PreferenceList_PaperColumn extends PaperColumn {
         }
         $this->topics = ($this->view_option("topics") ?? $this->topics)
             && $pl->conf->has_topics();
-        $pl->qopts["allReviewerPreference"] = true;
+        $pl->sqi->want_allReviewerPreference();
         if ($this->topics) {
-            $pl->qopts["topics"] = true;
+            $pl->sqi->want_topics();
         }
         if (($visible & FieldRender::CFLIST) !== 0) {
             $pl->conf->stash_hotcrp_pc($pl->user);
@@ -29,7 +29,7 @@ class PreferenceList_PaperColumn extends PaperColumn {
         return true;
     }
     function content_empty(PaperList $pl, PaperInfo $row) {
-        return !$pl->user->is_admin($row);
+        return !$pl->user->can_view_preference($row);
     }
     function content(PaperList $pl, PaperInfo $row) {
         $ts = [];
